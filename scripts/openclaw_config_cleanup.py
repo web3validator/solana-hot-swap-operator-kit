@@ -9,7 +9,7 @@ from typing import Any
 OMNIROUTE_PORT_MARKERS = ("localhost:20128", "127.0.0.1:20128", "[::1]:20128")
 OMNIROUTE_PROVIDER_NAMES = {"kiro", "omniroute"}
 OMNIROUTE_MODEL_PREFIXES = ("kiro/", "omniroute/")
-DEFAULT_PRIMARY_MODEL = "codex/gpt-5.5"
+DEFAULT_PRIMARY_MODEL = "openai/gpt-5.6-sol"
 DEFAULT_FALLBACK_MODEL = "openai/gpt-5.5"
 
 

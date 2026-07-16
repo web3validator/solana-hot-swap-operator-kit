@@ -28,7 +28,7 @@ usage() {
     '  OPENCLAW_RELAY_ROOT=/opt/solana-hot-swap-operator-kit/relay' \
     '  OPENCLAW_RELAY_CONFIG_DIR=/etc/solana-hotswap/openclaw' \
     '  OPENCLAW_RELAY_ALLOWLIST=127.0.0.1,::1' \
-    '  OPENCLAW_RELAY_MODEL=openai/gpt-5.5' \
+    '  OPENCLAW_RELAY_MODEL=openai/gpt-5.6-sol' \
     '  OPENCLAW_RELAY_THINKING=low'
 }
 
@@ -185,7 +185,7 @@ gateway_port="${OPENCLAW_GATEWAY_PORT:-18789}"
 relay_port="${OPENCLAW_RELAY_PORT:-20129}"
 relay_host="${OPENCLAW_RELAY_HOST:-0.0.0.0}"
 relay_allowlist="${OPENCLAW_RELAY_ALLOWLIST:-127.0.0.1,::1}"
-relay_model="${OPENCLAW_RELAY_MODEL:-openai/gpt-5.5}"
+relay_model="${OPENCLAW_RELAY_MODEL:-openai/gpt-5.6-sol}"
 relay_thinking="${OPENCLAW_RELAY_THINKING:-low}"
 relay_timeout_ms="${OPENCLAW_RELAY_TIMEOUT_MS:-180000}"
 openclaw_workspace="${OPENCLAW_WORKSPACE:-$run_home/.openclaw/workspace}"
