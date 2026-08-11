@@ -17,7 +17,8 @@ set -euo pipefail
 ENV_FILE="${HOTSWAP_ENV_FILE:-/etc/solana-hotswap/hotswap.env}"
 [ -r "$ENV_FILE" ] && { set -a; . "$ENV_FILE"; set +a; }
 : "${CHERRY_SSH_KEY:?missing CHERRY_SSH_KEY}"
-SOURCE_HOST="${SOLANA_SOURCE:?missing SOLANA_SOURCE (to relay snapshot-finder)}"
+SOURCE_HOST="${SOLANA_SOURCE:-}"          # only used as a fallback finder source
+SNAPSHOT_FINDER_REPO="${SNAPSHOT_FINDER_REPO:-https://github.com/web3validator/solana-snapshot-finder.git}"
 TARGET_USER="${CHERRY_TARGET_SSH_USER:-root}"
 NOVOTE_SERVICE="${TARGET_NOVOTE_SERVICE:-solana-novote.service}"
 MIN_GB="${SNAPSHOT_DEDICATED_MIN_GB:-500}"
@@ -35,13 +36,16 @@ ssh_t() { ssh -i "$CHERRY_SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=acc
 
 echo "== snapshot-finder for target $SERVER_IP =="
 
-# 1. Ensure snapshot-finder is present on the target (relay operator copy from source).
+# 1. Ensure snapshot-finder is present on the target. Clone the public fork directly on the
+#    target (it has outbound internet) — this avoids any SSH-to-source dependency, because the
+#    source control key is default-deny until the swap window (Phase 2).
 if ! ssh_t 'test -x /root/solana-snapshot-finder/venv/bin/python' 2>/dev/null; then
-  echo "installing snapshot-finder (relay from $SOURCE_HOST)"
-  ssh -i "${SOLANA_SSH_KEY:?missing SOLANA_SSH_KEY}" -o BatchMode=yes -o ConnectTimeout=10 "$SOURCE_HOST" \
-    'cd ~ && tar czf - --exclude=solana-snapshot-finder/venv --exclude=solana-snapshot-finder/.git solana-snapshot-finder' \
-    | ssh_t 'rm -rf /root/solana-snapshot-finder && tar xzf - -C /root/'
-  ssh_t 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -qq python3-venv >/dev/null 2>&1 || true; cd /root/solana-snapshot-finder && python3 -m venv venv && ./venv/bin/pip install -q -r requirements.txt'
+  echo "installing snapshot-finder (clone $SNAPSHOT_FINDER_REPO)"
+  ssh_t "export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -qq python3-venv git >/dev/null 2>&1 || true
+    rm -rf /root/solana-snapshot-finder
+    git clone -q '$SNAPSHOT_FINDER_REPO' /root/solana-snapshot-finder
+    cd /root/solana-snapshot-finder && python3 -m venv venv && ./venv/bin/pip install -q -r requirements.txt"
 fi
 
 # 2. On the target: dedicated disk (best effort) -> stop validators -> run finder -> chown.
