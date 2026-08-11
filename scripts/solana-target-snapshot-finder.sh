@@ -47,7 +47,11 @@ fi
 # 2. On the target: dedicated disk (best effort) -> stop validators -> run finder -> chown.
 # Runs BEFORE the no-vote unit is (re)generated, so it repoints the BASE solana.service that
 # solana-target-novote-remote.sh copies from — the path then survives every unit regeneration.
-ssh_t "NOVOTE_SERVICE='$NOVOTE_SERVICE' MIN_GB='$MIN_GB' bash -s" <<'REMOTE'
+ssh_t "NOVOTE_SERVICE='$NOVOTE_SERVICE' MIN_GB='$MIN_GB' \
+  SNAPSHOT_FINDER_TIMEOUT='${SNAPSHOT_FINDER_TIMEOUT:-600}' \
+  SNAPSHOT_MAX_AGE_SLOTS='${SNAPSHOT_MAX_AGE_SLOTS:-25000}' \
+  SNAPSHOT_MIN_SPEED_MB='${SNAPSHOT_MIN_SPEED_MB:-80}' \
+  SNAPSHOT_IP_BLACKLIST='${SNAPSHOT_IP_BLACKLIST:-}' bash -s" <<'REMOTE'
 set -e
 base_unit="/etc/systemd/system/solana.service"   # source novote-remote.sh copies from
 # --- best-effort dedicated snapshot disk ---
@@ -83,10 +87,29 @@ pkill -9 -f snapshot-finder.py 2>/dev/null || true
 pkill -9 -f 'wget.*snapshot' 2>/dev/null || true
 sleep 2
 rm -f "$snaps"/tmp-* 2>/dev/null || true
-# --- run finder (foreground; caller starts the validator afterwards) ---
+# --- run finder with a HARD time budget; if it can't deliver a snapshot in time, bail so the
+#     caller starts the validator with agave's built-in snapshot search instead (do not spin
+#     forever on flaky public RPCs). Default budget: 600s (10 min). ---
 cd /root/solana-snapshot-finder
-./venv/bin/python snapshot-finder.py --snapshot_path "$snaps" --with_private_rpc --num_of_retries 100
-chown -R ubuntu:ubuntu "$snaps"
-echo "SNAPSHOT_READY path=$snaps"
+rc=0
+timeout "${SNAPSHOT_FINDER_TIMEOUT:-600}" ./venv/bin/python snapshot-finder.py \
+  --snapshot_path "$snaps" --with_private_rpc --num_of_retries 100 \
+  --max_snapshot_age "${SNAPSHOT_MAX_AGE_SLOTS:-25000}" \
+  --min_download_speed "${SNAPSHOT_MIN_SPEED_MB:-80}" \
+  ${SNAPSHOT_IP_BLACKLIST:+--ip_blacklist "$SNAPSHOT_IP_BLACKLIST"} || rc=$?
+pkill -9 -f 'wget.*snapshot' 2>/dev/null || true
+if ls "$snaps"/snapshot-*.tar.zst >/dev/null 2>&1; then
+  chown -R ubuntu:ubuntu "$snaps"
+  echo "SNAPSHOT_READY path=$snaps"
+else
+  rm -f "$snaps"/tmp-* 2>/dev/null || true
+  echo "SNAPSHOT_FINDER_NO_RESULT rc=$rc (timeout/no snapshot in budget) -> agave-native fallback"
+  exit 3
+fi
 REMOTE
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "== snapshot-finder gave up (rc=$rc); caller falls back to agave built-in snapshot search =="
+  exit "$rc"
+fi
 echo "== snapshot-finder done =="
