@@ -223,13 +223,13 @@ hostname
 date -u +"utc=%Y-%m-%dT%H:%M:%SZ"
 systemctl is-active ssh || systemctl is-active sshd || true
 tmux ls 2>/dev/null || true
-pgrep -af 'install-runner|fire-full-setup|apt-get|git clone|make|gcc|cargo|fdctl' || true
+pgrep -af 'install-runner|fire-full-setup|jito-full-setup|apt-get|git clone|make|gcc|cargo|fdctl|agave-validator' || true
 lsblk -e7 -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
 cat /proc/mdstat || true
 if command -v sudo >/dev/null 2>&1; then
-  sudo bash -c 'log=$(ls -1t /root/fire-full-setup-*.log 2>/dev/null | head -n1 || true); if [ -n "$log" ]; then tail -120 "$log"; fi' || true
+  sudo bash -c 'log=$(ls -1t /root/fire-full-setup-*.log /root/firedancer-full-setup-*.log /root/jito-full-setup-*.log 2>/dev/null | head -n1 || true); if [ -n "$log" ]; then tail -120 "$log"; fi' || true
 else
-  tail -120 /root/fire-full-setup-*.log 2>/dev/null || true
+  tail -120 /root/fire-full-setup-*.log /root/firedancer-full-setup-*.log /root/jito-full-setup-*.log 2>/dev/null || true
 fi
 systemctl is-active fire 2>/dev/null || true
 systemctl is-active solana 2>/dev/null || true
@@ -396,12 +396,23 @@ def default_variant_ids() -> list[int]:
 
 def cherry_order_payload() -> dict:
     ssh_key_id = require_int_env("CHERRY_SSH_KEY_ID")
+    # Inject the automation key plus any admin key(s) (e.g. the operator's laptop) at
+    # provision time so they are present from first boot, before bootstrap runs.
+    # CHERRY_ADMIN_SSH_KEY_ID accepts one or more comma/space-separated Cherry key ids.
+    ssh_key_ids = [ssh_key_id]
+    for extra in env("CHERRY_ADMIN_SSH_KEY_ID").replace(",", " ").split():
+        try:
+            eid = int(extra)
+        except ValueError:
+            continue
+        if eid not in ssh_key_ids:
+            ssh_key_ids.append(eid)
     payload = {
         "plan": env("CHERRY_PLAN", "amd-ryzen-9950x"),
         "region": env("CHERRY_REGION", "LT-Siauliai"),
         "image": env("CHERRY_IMAGE", "ubuntu_24_04_64bit"),
         "hostname": env("CHERRY_HOSTNAME", "solana-hotswap"),
-        "ssh_keys": [ssh_key_id],
+        "ssh_keys": ssh_key_ids,
         "cycle": env("CHERRY_CYCLE", "hourly"),
         "spot_market": env("CHERRY_SPOT_MARKET", "false").lower() == "true",
         "tags": {
@@ -769,6 +780,29 @@ def try_ssh_user(
     )
 
 
+def rotate_reused_ip_known_host(ip: str, known_hosts: str) -> None:
+    """Drop only a stale provider-IP key after verifying SERVER_ID still owns IP."""
+    sid = server_id()
+    data, _ = api_request("GET", f"servers/{sid}")
+    provider_ip = extract_ip(extract_server(data))
+    if provider_ip != ip:
+        fail(
+            f"refusing host-key rotation: Cherry server {sid} reports {provider_ip!r}, expected {ip!r}",
+            35,
+        )
+    path = Path(known_hosts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(exist_ok=True)
+    for host in (ip, f"[{ip}]:22"):
+        subprocess.run(
+            ["ssh-keygen", "-q", "-R", host, "-f", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    print(f"cherry_reused_ip_known_host_rotated=true server_id={sid} ip={ip}")
+
+
 def cmd_cherry_wait_ssh(args) -> None:
     ip = server_ip()
     key = env("CHERRY_SSH_KEY")
@@ -783,7 +817,9 @@ def cmd_cherry_wait_ssh(args) -> None:
     deadline = time.time() + int(args.timeout_seconds)
     interval = int(args.interval_seconds)
     last_error = ""
+    rotated_reused_ip = False
     while time.time() <= deadline:
+        rotated_this_round = False
         for user in ("ubuntu", "root"):
             result = try_ssh_user(user, ip, key, known_hosts)
             if result.returncode == 0:
@@ -793,6 +829,22 @@ def cmd_cherry_wait_ssh(args) -> None:
             stderr = result.stderr.strip().splitlines()
             if stderr:
                 last_error = stderr[-1]
+            full_stderr = result.stderr.lower()
+            if (
+                not rotated_reused_ip
+                and env("CHERRY_ROTATE_REUSED_IP_HOST_KEY", "true").lower() == "true"
+                and (
+                    "host key verification failed" in full_stderr
+                    or "remote host identification has changed" in full_stderr
+                )
+            ):
+                rotate_reused_ip_known_host(ip, known_hosts)
+                rotated_reused_ip = True
+                rotated_this_round = True
+                last_error = ""
+                break
+        if rotated_this_round:
+            continue
         if last_error:
             print(f"ssh_wait_last_error={last_error}", file=sys.stderr)
         time.sleep(interval)
@@ -846,7 +898,7 @@ def cmd_cherry_verify(_args) -> None:
     ip = server_ip()
     key = env("CHERRY_SSH_KEY")
     last = None
-    for user in ("ubuntu", "root"):
+    for user in ("root", "ubuntu"):
         try:
             run_remote(
                 f"{user}@{ip}",
@@ -871,7 +923,7 @@ def cmd_post_bootstrap_verify(_args) -> None:
     ip = server_ip()
     key = env("CHERRY_SSH_KEY")
     last = None
-    for user in ("ubuntu", "root"):
+    for user in ("root", "ubuntu"):
         try:
             run_remote(
                 f"{user}@{ip}",
@@ -915,12 +967,20 @@ def run_safety_gate(strict: bool) -> None:
         )
         return
     try:
-        run_remote(
-            f"ubuntu@{ip}",
-            SAFETY_REMOTE,
-            key=env("CHERRY_SSH_KEY"),
-            known_hosts=cherry_known_hosts(),
-        )
+        last = None
+        for user in ("root", "ubuntu"):
+            try:
+                run_remote(
+                    f"{user}@{ip}",
+                    SAFETY_REMOTE,
+                    key=env("CHERRY_SSH_KEY"),
+                    known_hosts=cherry_known_hosts(),
+                )
+                return
+            except subprocess.CalledProcessError as exc:
+                last = exc
+        if last:
+            raise last
     except subprocess.CalledProcessError as exc:
         if (
             exc.returncode == 51

@@ -80,7 +80,7 @@ curl_args=(
   --data-urlencode "text=$message"
 )
 if [ -n "$lifetime_buttons_server_id" ]; then
-  reply_markup="$(printf '{\"inline_keyboard\":[[{\"text\":\"⏱ 240 мин\",\"callback_data\":\"cherry_lifetime_set:240:%s\"},{\"text\":\"⏱ 500 мин\",\"callback_data\":\"cherry_lifetime_set:500:%s\"}],[{\"text\":\"🗓 3 дня\",\"callback_data\":\"cherry_lifetime_set:4320:%s\"}]]}' "$lifetime_buttons_server_id" "$lifetime_buttons_server_id" "$lifetime_buttons_server_id")"
+  reply_markup="$(printf '{\"inline_keyboard\":[[{\"text\":\"⏱ 240 min\",\"callback_data\":\"cherry_lifetime_set:240:%s\"},{\"text\":\"⏱ 500 min\",\"callback_data\":\"cherry_lifetime_set:500:%s\"}],[{\"text\":\"🗓 3 days\",\"callback_data\":\"cherry_lifetime_set:4320:%s\"}]]}' "$lifetime_buttons_server_id" "$lifetime_buttons_server_id" "$lifetime_buttons_server_id")"
   curl_args+=(--data-urlencode "reply_markup=$reply_markup")
 fi
 

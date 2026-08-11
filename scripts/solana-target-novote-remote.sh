@@ -116,10 +116,18 @@ write_unit() {
       { print }
     ' "$jito_unit" > "$unit"
     sed -i '/^WantedBy=/s/solana.service/multi-user.target/' "$unit"
+    # XDP needs CAP_NET_ADMIN/CAP_NET_RAW (+PERFMON/BPF). The setup-repo base unit can omit
+    # them, which crash-loops the no-vote validator on start. Guarantee them via a drop-in.
+    install -d -m 0755 "$unit.d"
+    cat > "$unit.d/10-xdp-caps.conf" <<'CAPS'
+[Service]
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_PERFMON CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_PERFMON CAP_BPF
+CAPS
     grep -q -- "--identity $ordinary_secondary" "$unit" || block "Jito no-vote unit identity rewrite failed"
     ! grep -q -- '--vote-account\|--authorized-voter' "$unit" || block "Jito no-vote unit still contains voting keys"
     grep -q -- '--no-voting' "$unit" || block "Jito no-vote unit is missing --no-voting"
-    grep -q -- '--snapshots /mnt/accounts/snaps' "$unit" || block "Jito no-vote unit snapshots path is not the real accounts-disk directory"
+    grep -qE -- '--snapshots (/mnt/accounts/snaps|/mnt/snapshots)' "$unit" || block "Jito no-vote unit snapshots path is unexpected (want /mnt/accounts/snaps or dedicated /mnt/snapshots)"
     grep -q -- '--bam-url http://.*\.mainnet\.bam\.jito\.wtf' "$unit" || block "Jito no-vote unit lost BAM URL"
     grep -q '^Conflicts=solana.service$' "$unit" || block "Jito no-vote unit does not conflict with production service"
     ! grep -q '^Conflicts=solana-novote.service$' "$unit" || block "Jito no-vote unit conflicts with itself"

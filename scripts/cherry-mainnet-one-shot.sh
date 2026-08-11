@@ -125,23 +125,33 @@ wait_for_ssh() {
 
 wait_until_bootstrap_window() {
   delay="${CHERRY_BOOTSTRAP_DELAY_SECONDS:-1200}"
+  poll="${CHERRY_BOOTSTRAP_POLL_SECONDS:-120}"
   if [ "$delay" -le 0 ]; then
     echo "bootstrap_min_age_disabled=true"
     return
   fi
   if [ -n "${CREATED_AT_EPOCH:-}" ]; then
-    now="$(date +%s)"
-    target=$((CREATED_AT_EPOCH + delay))
-    remaining=$((target - now))
-    if [ "$remaining" -gt 0 ]; then
-      echo "== waiting ${remaining}s until target reaches minimum bootstrap age (${delay}s from create) =="
-      sleep "$remaining"
-    else
-      echo "bootstrap_min_age_satisfied=true"
-    fi
+    # Poll every ${poll}s (default 2 min) instead of one blind sleep, so progress is
+    # visible and bootstrap starts as soon as the minimum age is reached.
+    while :; do
+      now="$(date +%s)"
+      remaining=$(( CREATED_AT_EPOCH + delay - now ))
+      if [ "$remaining" -le 0 ]; then
+        echo "bootstrap_min_age_satisfied=true"
+        break
+      fi
+      step=$(( poll < remaining ? poll : remaining ))
+      echo "== waiting: ${remaining}s left until minimum bootstrap age (${delay}s from create); re-check in ${step}s =="
+      sleep "$step"
+    done
   else
-    echo "== CREATED_AT_EPOCH missing; waiting fallback ${delay}s before bootstrap =="
-    sleep "$delay"
+    echo "== CREATED_AT_EPOCH missing; waiting fallback ${delay}s before bootstrap (poll ${poll}s) =="
+    waited=0
+    while [ "$waited" -lt "$delay" ]; do
+      step=$(( delay - waited )); [ "$step" -gt "$poll" ] && step="$poll"
+      sleep "$step"; waited=$(( waited + step ))
+      echo "== fallback wait: ${waited}/${delay}s =="
+    done
   fi
 }
 

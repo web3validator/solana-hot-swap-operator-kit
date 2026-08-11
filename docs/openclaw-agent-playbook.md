@@ -23,7 +23,7 @@ Before running any of these commands:
 The agent must ask:
 
 ```text
-Какую версию Firedancer ставим? Сейчас в приватном env указано FD_VERSION=<current>. Подтверди эту версию или дай новый tag.
+Which Firedancer version are we installing? The private env currently has FD_VERSION=<current>. Confirm this version or provide a new tag.
 ```
 
 The agent may check the current value without printing the full env:
@@ -47,7 +47,7 @@ After updating, verify only this key:
 sudo -n sh -c "grep '^FD_VERSION=' /etc/solana-hotswap/hotswap.env"
 ```
 
-## If the operator says “Запускай Cherry”
+## If the operator says “Launch Cherry”
 
 Do not immediately create a server unless the same message already contains both:
 
@@ -57,9 +57,9 @@ Do not immediately create a server unless the same message already contains both
 Default response should be:
 
 ```text
-Перед запуском подтверди:
-1. Версия Firedancer: оставить текущую FD_VERSION=<current> или поставить другой tag?
-2. Разрешаешь создать один paid hourly Cherry server?
+Before launching, confirm:
+1. Firedancer version: keep the current FD_VERSION=<current> or set a different tag?
+2. Do you authorize creating one paid hourly Cherry server?
 ```
 
 Only after confirmation proceed.

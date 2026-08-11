@@ -163,27 +163,34 @@ cmd_prepare() {
   local confirm="$1"
   require_prev prepare || return 1
   confirm_or_preview prepare "$confirm" || { echo; echo "Preview: would rent Cherry ($CHERRY_PLAN/$CHERRY_REGION), bootstrap vanilla $JITO_VERSION, start no-vote sync."; "$GUARD" --env-file "$ENV_FILE" cherry-balance >/dev/null 2>&1 && echo "cherry api: OK"; return 0; }
-  require_control_key || return 1
+  # NOTE: prepare touches only the Cherry API + the rented target (no mainnet source SSH),
+  # so it does NOT require the control key. The mainnet window opens at 'sendkeys'.
   state_set prepare running
   notify "🟢 Phase 1/5 prepare: renting Cherry target + bootstrap ($JITO_VERSION, vanilla)…"
   local lg="$LOG_DIR/prepare-$(date -u +%Y%m%dT%H%M%SZ).log"
-  {
-    log "cherry-create"; "$GUARD" --env-file "$ENV_FILE" cherry-create
-    log "cherry-wait-ssh"; "$GUARD" --env-file "$ENV_FILE" cherry-wait-ssh
-    log "post-bootstrap-verify"; "$GUARD" --env-file "$ENV_FILE" post-bootstrap-verify
-  } 2>&1 | tee "$lg"
-  # capture server id / ip from guard status
-  local sid ip
-  sid=$("$GUARD" --env-file "$ENV_FILE" cherry-status 2>/dev/null | python3 -c 'import json,sys
-try:
- d=json.load(sys.stdin); s=d[0] if isinstance(d,list) else d
- print(s.get("id") or s.get("server_id") or "")
-except Exception: print("")' 2>/dev/null || true)
-  [ -n "$sid" ] && state_put_target server_id "$sid"
+  fail_prepare() { state_set prepare failed "$1"; notify "🔴 Phase 1 failed at $1 — see $lg"; echo "Phase 1 FAILED at $1. Log: $lg"; }
+  # Rent + wait-ip + wait-ssh + bootstrap (build $JITO_VERSION on target) + reboot + verify,
+  # all via the proven one-shot orchestrator. --confirm passes the guard's paid-create token.
+  # (If a Cherry server already exists in the project, use '--bootstrap' out-of-band instead;
+  #  --create-and-bootstrap will refuse to double-order.)
+  log "create-and-bootstrap (paid rental + build + verify)"
+  if ! ( cd "$REPO_ROOT" && CONFIRM_PAID_CHERRY_CREATE=I_CONFIRM_ONE_HOURLY_SERVER HOTSWAP_ENV_FILE="$ENV_FILE" \
+        ./scripts/cherry-mainnet-one-shot.sh --create-and-bootstrap ) 2>&1 | tee "$lg"; then fail_prepare create-and-bootstrap; return 1; fi
+  # capture SERVER_ID/IP from the latest create state file the one-shot wrote
+  local sf
+  sf=$(ls -t "$REPO_ROOT"/runs/cherry-attempts/cherry-create-*.env 2>/dev/null | head -1)
+  if [ -n "$sf" ]; then set -a; . "$sf"; set +a; [ -n "${SERVER_ID:-}" ] && state_put_target server_id "$SERVER_ID"; [ -n "${SERVER_IP:-}" ] && state_put_target ip "$SERVER_IP"; state_put_target create_state_file "$sf"; fi
+  # Pre-populate the snapshot via snapshot-finder (fresh snapshot on a dedicated disk when one
+  # is free, validators stopped so agave does not double-download). Non-fatal: on failure the
+  # no-vote sync below falls back to agave's built-in (slow) snapshot search.
+  log "snapshot-finder (pre-populate snapshot)"
+  if ! HOTSWAP_ENV_FILE="$ENV_FILE" "$SCRIPTS/solana-target-snapshot-finder.sh" 2>&1 | tee -a "$lg"; then
+    log "WARN: snapshot-finder step failed; no-vote sync will fall back to agave-native snapshot search"
+  fi
   # Stripped no-vote catch-up: target runs as its OWN ordinary unstaked secondary with
   # vote-account/authorized-voter removed + --no-voting. No staked keys present yet.
-  log "no-vote sync (stripped catch-up)"; "$SCRIPTS/solana-target-novote-sync.sh" --execute --all 2>&1 | tee -a "$lg" || {
-      state_set prepare failed "no-vote sync failed; see $lg"; notify "🔴 Phase 1 failed at no-vote sync. See $lg"; return 1; }
+  log "no-vote sync (stripped catch-up)"
+  if ! CONFIRM_TARGET_NOVOTE_SYNC=I_CONFIRM_TARGET_NOVOTE_SYNC "$SCRIPTS/solana-target-novote-sync.sh" --execute --all 2>&1 | tee -a "$lg"; then fail_prepare no-vote-sync; return 1; fi
   state_set prepare done "log:$lg"
   notify "✅ Phase 1/5 prepare done: target up, replaying as unstaked secondary, NOT voting. Next: sendkeys."
   echo "Phase 1 done. Next: $0 sendkeys"
