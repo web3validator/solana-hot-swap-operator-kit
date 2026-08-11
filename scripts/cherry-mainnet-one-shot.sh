@@ -21,7 +21,10 @@ usage() {
     '  HOTSWAP_ENV_FILE=/etc/solana-hotswap/hotswap.env' \
     '  CHERRY_BOOTSTRAP_DELAY_SECONDS=1200' \
     '  CHERRY_BOOTSTRAP_TMUX=true' \
-    '  CHERRY_BOOTSTRAP_SESSION=solana-bootstrap'
+    '  CHERRY_BOOTSTRAP_SESSION=solana-bootstrap' \
+    '  CHERRY_TARGET_PASSWORD_SSH_HARDENING=true' \
+    '  CHERRY_TARGET_PASSWORD_ROTATE_USERS=auto (root plus every normal interactive login user)' \
+    '  CHERRY_TARGET_PREPARE_SECONDARY=true'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -60,6 +63,12 @@ fi
 set -a
 . "$env_file"
 set +a
+
+: "${VALIDATOR_CLIENT:?missing VALIDATOR_CLIENT in $env_file; select firedancer or jito explicitly}"
+case "$VALIDATOR_CLIENT" in
+  firedancer|jito) ;;
+  *) echo "BLOCKER: VALIDATOR_CLIENT must be firedancer or jito, got: $VALIDATOR_CLIENT" >&2; exit 2 ;;
+esac
 
 cd "$repo_root"
 
@@ -154,22 +163,75 @@ notify_telegram() {
   HOTSWAP_ENV_FILE="$env_file" "$repo_root/scripts/notify-telegram.sh" --message "$message" || true
 }
 
-post_bootstrap_reboot_and_notify() {
+run_target_password_ssh_hardening() {
   target="$1"
   root_cmd="$2"
-  if [ "${CHERRY_REBOOT_AFTER_BOOTSTRAP:-true}" != "true" ]; then
-    notify_telegram "Cherry target bootstrap complete: ${SERVER_IP:-unknown}. Reboot disabled. Ready for key staging after operator verification."
+
+  if [ "${CHERRY_TARGET_PASSWORD_SSH_HARDENING:-true}" != "true" ]; then
+    echo "target_password_ssh_hardening=skipped"
+    notify_telegram "Cherry target bootstrap complete: ${SERVER_IP:-unknown}. Password/SSH hardening skipped by CHERRY_TARGET_PASSWORD_SSH_HARDENING=false."
     return 0
   fi
 
-  notify_telegram "Cherry target bootstrap complete: ${SERVER_IP:-unknown}. Rebooting now; I will notify when SSH is back."
+  rotate_users="${CHERRY_TARGET_PASSWORD_ROTATE_USERS:-auto}"
+  permit_root_login="${CHERRY_TARGET_SSH_PERMIT_ROOT_LOGIN:-prohibit-password}"
+
+  echo "== rotate target passwords and harden SSH before reboot =="
+  ssh "${ssh_args[@]}" "$target" "${root_cmd}env TARGET_PASSWORD_ROTATE_USERS=$(remote_quote "$rotate_users") TARGET_SSH_HARDENING_PERMIT_ROOT_LOGIN=$(remote_quote "$permit_root_login") bash /root/solana-target-password-ssh-hardening.sh"
+
+  echo "== verify post-hardening SSH key access =="
+  ssh "${ssh_args[@]}" "$target" true
+  echo "target_password_ssh_hardening_verified=true"
+}
+
+prepare_target_secondary_layout() {
+  target="$1"
+  root_cmd="$2"
+
+  if [ "${CHERRY_TARGET_PREPARE_SECONDARY:-true}" != "true" ]; then
+    echo "target_secondary_layout=skipped"
+    return 0
+  fi
+
+  echo "== prepare target-only ordinary secondary identity layout =="
+  ssh "${ssh_args[@]}" "$target" "${root_cmd}env CONFIRM_TARGET_SECONDARY_LAYOUT=I_CONFIRM_TARGET_SECONDARY_LAYOUT TARGET_VALIDATOR_USER=$(remote_quote "${FD_USER:-ubuntu}") bash /root/solana-target-prepare-secondary.sh --execute"
+}
+
+post_bootstrap_reboot_and_notify() {
+  target="$1"
+  root_cmd="$2"
+  run_target_password_ssh_hardening "$target" "$root_cmd"
+
+  if [ "${CHERRY_REBOOT_AFTER_BOOTSTRAP:-true}" != "true" ]; then
+    prepare_target_secondary_layout "$target" "$root_cmd"
+    notify_telegram "Cherry target bootstrap complete: ${SERVER_IP:-unknown}. Password/SSH hardening and target-only secondary layout done. Reboot disabled. Ready for operator verification."
+    return 0
+  fi
+
+  notify_telegram "Cherry target bootstrap complete: ${SERVER_IP:-unknown}. Password/SSH hardening done. Rebooting now; I will notify when SSH is back."
   echo "== reboot target after bootstrap =="
-  ssh "${ssh_args[@]}" "$target" "${root_cmd}reboot" >/dev/null 2>&1 || true
-  sleep "${CHERRY_REBOOT_INITIAL_WAIT_SECONDS:-30}"
+  boot_id_before="$(ssh "${ssh_args[@]}" "$target" 'cat /proc/sys/kernel/random/boot_id')"
+  ssh "${ssh_args[@]}" "$target" "${root_cmd}systemctl reboot" >/dev/null 2>&1 || true
+  reboot_down_deadline="$(( $(date +%s) + ${CHERRY_REBOOT_DOWN_TIMEOUT_SECONDS:-120} ))"
+  while ssh "${ssh_args[@]}" "$target" true >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$reboot_down_deadline" ]; then
+      echo "BLOCKER: target did not go down for reboot" >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "target_reboot_went_down=true"
   ./scripts/solana-cherry-hotswap-guard.sh cherry-wait-ssh --timeout-seconds "${CHERRY_REBOOT_WAIT_SSH_TIMEOUT_SECONDS:-1800}" --interval-seconds "${CHERRY_REBOOT_WAIT_SSH_INTERVAL_SECONDS:-30}" --initial-delay-seconds 0
+  boot_id_after="$(ssh "${ssh_args[@]}" "$target" 'cat /proc/sys/kernel/random/boot_id')"
+  if [ -z "$boot_id_before" ] || [ -z "$boot_id_after" ] || [ "$boot_id_before" = "$boot_id_after" ]; then
+    echo "BLOCKER: target reboot was not proven by boot_id change" >&2
+    return 1
+  fi
+  echo "target_reboot_boot_id_changed=true"
   echo "== post-reboot verify =="
   ./scripts/solana-cherry-hotswap-guard.sh post-bootstrap-verify
-  notify_telegram "Cherry target is ready after reboot: ${SERVER_IP:-unknown}. Firedancer bootstrap passed. Пересылай ключи на target, затем запускаем fire/sync stage."
+  prepare_target_secondary_layout "$target" "$root_cmd"
+  notify_telegram "Cherry target is ready after reboot: ${SERVER_IP:-unknown}. ${VALIDATOR_CLIENT} bootstrap and target-only secondary layout passed. Production key transfer still requires the final operator gate."
 }
 
 bootstrap_target() {
@@ -182,7 +244,19 @@ bootstrap_target() {
 
   : "${SOLANA_SETUP_REPO:?missing SOLANA_SETUP_REPO in $env_file}"
   : "${SOLANA_SETUP_BRANCH:?missing SOLANA_SETUP_BRANCH in $env_file}"
-  : "${FD_VERSION:?missing FD_VERSION in $env_file}"
+  validator_client="$VALIDATOR_CLIENT"
+  case "$validator_client" in
+    firedancer)
+      : "${FD_VERSION:?missing FD_VERSION in $env_file}"
+      ;;
+    jito)
+      : "${JITO_VERSION:?missing JITO_VERSION in $env_file}"
+      ;;
+    *)
+      echo "BLOCKER: VALIDATOR_CLIENT must be firedancer or jito, got: $validator_client" >&2
+      exit 6
+      ;;
+  esac
   : "${FD_NETWORK:?missing FD_NETWORK in $env_file}"
   : "${SSH_ALLOW_CIDR:?missing SSH_ALLOW_CIDR in $env_file}"
 
@@ -224,12 +298,18 @@ bootstrap_target() {
   {
     printf 'SOLANA_SETUP_REPO=%q\n' "$SOLANA_SETUP_REPO"
     printf 'SOLANA_SETUP_BRANCH=%q\n' "$SOLANA_SETUP_BRANCH"
-    printf 'FD_VERSION=%q\n' "$FD_VERSION"
+    printf 'VALIDATOR_CLIENT=%q\n' "$validator_client"
+    printf 'FD_VERSION=%q\n' "${FD_VERSION:-}"
+    printf 'JITO_VERSION=%q\n' "${JITO_VERSION:-}"
     printf 'FD_NETWORK=%q\n' "$FD_NETWORK"
+    printf 'SOLANA_SOURCE=%q\n' "${SOLANA_SOURCE:-}"
     printf 'SSH_ALLOW_CIDR=%q\n' "$SSH_ALLOW_CIDR"
     printf 'FD_USER=%q\n' "${FD_USER:-ubuntu}"
     printf 'BAM_REGION=%q\n' "${BAM_REGION:-dallas}"
-    printf 'SSH_PRIVATE_KEY_SHRED_AFTER_INSTALL=%q\n' "${SSH_PRIVATE_KEY_SHRED_AFTER_INSTALL:-false}"
+    printf 'BAM_URL_OVERRIDE=%q\n' "${BAM_URL_OVERRIDE:-}"
+    printf 'BLOCK_ENGINE_URL_OVERRIDE=%q\n' "${BLOCK_ENGINE_URL_OVERRIDE:-}"
+    printf 'JITO_COMMISSION_BPS_OVERRIDE=%q\n' "${JITO_COMMISSION_BPS_OVERRIDE:-0}"
+    printf 'SSH_PRIVATE_KEY_SHRED_AFTER_INSTALL=%q\n' "${SSH_PRIVATE_KEY_SHRED_AFTER_INSTALL:-true}"
     printf 'SSH_PRIVATE_KEY_FILE=%q\n' "/root/.ssh-secrets/cherry-bootstrap-key"
     printf 'TARGET_DISABLE_FIRE_UNTIL_KEYS=%q\n' "${TARGET_DISABLE_FIRE_UNTIL_KEYS:-true}"
     if [ -n "$extra_authorized_keys_file" ]; then
@@ -246,6 +326,8 @@ bootstrap_target() {
   scp "${ssh_args[@]}" "$repo_root/scripts/solana-cherry-target-tmux-runner.sh" "$target:/tmp/solana-cherry-target-tmux-runner.sh"
   scp "${ssh_args[@]}" "$repo_root/scripts/solana-cherry-target-tmux-start.sh" "$target:/tmp/solana-cherry-target-tmux-start.sh"
   scp "${ssh_args[@]}" "$repo_root/scripts/solana-target-keydrop-setup.sh" "$target:/tmp/solana-target-keydrop-setup.sh"
+  scp "${ssh_args[@]}" "$repo_root/scripts/solana-target-password-ssh-hardening.sh" "$target:/tmp/solana-target-password-ssh-hardening.sh"
+  scp "${ssh_args[@]}" "$repo_root/scripts/solana-target-prepare-secondary.sh" "$target:/tmp/solana-target-prepare-secondary.sh"
   scp "${ssh_args[@]}" "$bootstrap_env_file" "$target:/tmp/solana-cherry-bootstrap.env"
   scp "${ssh_args[@]}" "${CHERRY_SSH_KEY:?missing CHERRY_SSH_KEY}" "$target:/tmp/cherry-bootstrap-key"
   if [ -n "$extra_authorized_keys_file" ]; then
@@ -257,7 +339,7 @@ bootstrap_target() {
     extra_cleanup=""
   fi
   rm -f "$bootstrap_env_file"
-  ssh "${ssh_args[@]}" "$target" "${root_cmd}install -m 0700 /tmp/solana-cherry-target-bootstrap.sh /root/solana-cherry-target-bootstrap.sh && ${root_cmd}install -m 0700 /tmp/solana-cherry-target-tmux-runner.sh /root/solana-cherry-target-tmux-runner.sh && ${root_cmd}install -m 0700 /tmp/solana-cherry-target-tmux-start.sh /root/solana-cherry-target-tmux-start.sh && ${root_cmd}install -m 0700 /tmp/solana-target-keydrop-setup.sh /root/solana-target-keydrop-setup.sh && ${root_cmd}install -m 0600 /tmp/solana-cherry-bootstrap.env /root/solana-cherry-bootstrap.env && ${root_cmd}install -m 0600 /tmp/cherry-bootstrap-key /root/.ssh-secrets/cherry-bootstrap-key${extra_install} && rm -f /tmp/solana-cherry-target-bootstrap.sh /tmp/solana-cherry-target-tmux-runner.sh /tmp/solana-cherry-target-tmux-start.sh /tmp/solana-target-keydrop-setup.sh /tmp/solana-cherry-bootstrap.env /tmp/cherry-bootstrap-key${extra_cleanup}"
+  ssh "${ssh_args[@]}" "$target" "${root_cmd}install -m 0700 /tmp/solana-cherry-target-bootstrap.sh /root/solana-cherry-target-bootstrap.sh && ${root_cmd}install -m 0700 /tmp/solana-cherry-target-tmux-runner.sh /root/solana-cherry-target-tmux-runner.sh && ${root_cmd}install -m 0700 /tmp/solana-cherry-target-tmux-start.sh /root/solana-cherry-target-tmux-start.sh && ${root_cmd}install -m 0700 /tmp/solana-target-keydrop-setup.sh /root/solana-target-keydrop-setup.sh && ${root_cmd}install -m 0700 /tmp/solana-target-password-ssh-hardening.sh /root/solana-target-password-ssh-hardening.sh && ${root_cmd}install -m 0700 /tmp/solana-target-prepare-secondary.sh /root/solana-target-prepare-secondary.sh && ${root_cmd}install -m 0600 /tmp/solana-cherry-bootstrap.env /root/solana-cherry-bootstrap.env && ${root_cmd}install -m 0600 /tmp/cherry-bootstrap-key /root/.ssh-secrets/cherry-bootstrap-key${extra_install} && rm -f /tmp/solana-cherry-target-bootstrap.sh /tmp/solana-cherry-target-tmux-runner.sh /tmp/solana-cherry-target-tmux-start.sh /tmp/solana-target-keydrop-setup.sh /tmp/solana-target-password-ssh-hardening.sh /tmp/solana-target-prepare-secondary.sh /tmp/solana-cherry-bootstrap.env /tmp/cherry-bootstrap-key${extra_cleanup}"
 
   if [ "${CHERRY_BOOTSTRAP_TMUX:-true}" = "true" ]; then
     session="${CHERRY_BOOTSTRAP_SESSION:-solana-bootstrap}"

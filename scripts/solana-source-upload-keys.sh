@@ -16,7 +16,7 @@ usage() {
     '' \
     'Default local files:' \
     '  STAKED_IDENTITY_FILE=/mnt/ramdisk/staked-identity.json' \
-    '  SECONDARY_UNSTAKED_IDENTITY_FILE=/mnt/ramdisk/secondary-unstaked-identity.json' \
+    '  HOT_SWAP_SECONDARY_IDENTITY_FILE=/mnt/ramdisk/secondary-unstaked-identity-use-for-hot-swap.json' \
     '  VOTE_KEYPAIR_FILE=/mnt/ramdisk/vote-account-keypair.json' \
     '' \
     'Target:' \
@@ -79,7 +79,7 @@ if [ -z "$target_host" ]; then
 fi
 
 staked_identity_file="${STAKED_IDENTITY_FILE:-/mnt/ramdisk/staked-identity.json}"
-secondary_unstaked_identity_file="${SECONDARY_UNSTAKED_IDENTITY_FILE:-/mnt/ramdisk/secondary-unstaked-identity.json}"
+hot_swap_secondary_identity_file="${HOT_SWAP_SECONDARY_IDENTITY_FILE:-/mnt/ramdisk/secondary-unstaked-identity-use-for-hot-swap.json}"
 vote_keypair_file="${VOTE_KEYPAIR_FILE:-/mnt/ramdisk/vote-account-keypair.json}"
 connect_timeout="${SSH_CONNECT_TIMEOUT:-8}"
 known_hosts="${TARGET_KEYDROP_KNOWN_HOSTS:-${SSH_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}}"
@@ -126,7 +126,12 @@ check_key_permissions() {
   fi
 }
 
-for file in "$staked_identity_file" "$secondary_unstaked_identity_file" "$vote_keypair_file"; do
+if [ -n "${SECONDARY_UNSTAKED_IDENTITY_FILE:-}" ]; then
+  echo "BLOCKER: do not upload the source ordinary secondary identity; use HOT_SWAP_SECONDARY_IDENTITY_FILE for the dedicated hot-swap identity" >&2
+  exit 2
+fi
+
+for file in "$staked_identity_file" "$hot_swap_secondary_identity_file" "$vote_keypair_file"; do
   require_file "$file"
   validate_keypair_json "$file"
   check_key_permissions "$file"
@@ -135,7 +140,7 @@ done
 printf 'upload_mode=%s\n' "$mode"
 printf 'target_host=%s\n' "$target_host"
 printf 'staked_identity_file=%s\n' "$staked_identity_file"
-printf 'secondary_unstaked_identity_file=%s\n' "$secondary_unstaked_identity_file"
+printf 'hot_swap_secondary_identity_file=%s\n' "$hot_swap_secondary_identity_file"
 printf 'vote_keypair_file=%s\n' "$vote_keypair_file"
 printf 'known_hosts=%s\n' "$known_hosts"
 printf 'execute=%s\n' "$([ "$mode" = "execute" ] && printf 1 || printf 0)"
@@ -143,7 +148,7 @@ printf 'execute=%s\n' "$([ "$mode" = "execute" ] && printf 1 || printf 0)"
 printf '\n== planned upload ==\n'
 printf 'sftp -b generated-batch %q\n' "$target_host"
 printf '  put -p %q staked-identity.json\n' "$staked_identity_file"
-printf '  put -p %q secondary-unstaked-identity.json\n' "$secondary_unstaked_identity_file"
+printf '  put -p %q secondary-unstaked-identity-use-for-hot-swap.json\n' "$hot_swap_secondary_identity_file"
 printf '  put -p %q vote-account-keypair.json\n' "$vote_keypair_file"
 
 if [ "$mode" != "execute" ]; then
@@ -168,7 +173,7 @@ cleanup() {
 trap cleanup EXIT
 {
   printf 'put -p "%s" staked-identity.json\n' "$staked_identity_file"
-  printf 'put -p "%s" secondary-unstaked-identity.json\n' "$secondary_unstaked_identity_file"
+  printf 'put -p "%s" secondary-unstaked-identity-use-for-hot-swap.json\n' "$hot_swap_secondary_identity_file"
   printf 'put -p "%s" vote-account-keypair.json\n' "$vote_keypair_file"
 } > "$batch_file"
 

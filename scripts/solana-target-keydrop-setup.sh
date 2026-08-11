@@ -36,12 +36,13 @@ else
     usermod --shell "$keydrop_shell" "$user"
   fi
 fi
+passwd -l "$user" >/dev/null
 
 install -d -m 0755 -o root -g root "$root_dir"
 install -d -m 0700 -o "$user" -g "$user" "$incoming_dir"
 install -d -m 0755 -o root -g root "$auth_dir"
 install -d -m 0755 -o root -g root "$sshd_config_dir"
-install -m 0600 -o root -g root "$key_file" "$auth_dir/$user"
+install -m 0644 -o root -g root "$key_file" "$auth_dir/$user"
 
 {
   printf '%s\n' '# Managed by solana-hot-swap-operator-kit.'
@@ -73,4 +74,5 @@ printf 'keydrop_incoming_dir=%s\n' "$incoming_dir"
 printf 'keydrop_chroot=%s\n' "$root_dir"
 printf 'keydrop_authorized_keys=%s\n' "$auth_dir/$user"
 printf 'keydrop_shell=%s\n' "$keydrop_shell"
+printf 'keydrop_password_locked=true\n'
 printf 'keydrop_setup=ok\n'

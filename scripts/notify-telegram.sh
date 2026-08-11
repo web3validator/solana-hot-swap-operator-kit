@@ -3,10 +3,11 @@ set -euo pipefail
 
 env_file="${HOTSWAP_ENV_FILE:-/etc/solana-hotswap/hotswap.env}"
 message=""
+lifetime_buttons_server_id=""
 
 usage() {
   printf '%s\n' \
-    'Usage: scripts/notify-telegram.sh --message TEXT' \
+    'Usage: scripts/notify-telegram.sh --message TEXT [--lifetime-buttons SERVER_ID]' \
     '' \
     'Loads HOTSWAP_ENV_FILE and sends TEXT to Telegram if configured.' \
     'Required private env for sending:' \
@@ -18,6 +19,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --message)
       message="${2:-}"
+      shift
+      ;;
+    --lifetime-buttons)
+      lifetime_buttons_server_id="${2:-}"
       shift
       ;;
     -h|--help)
@@ -35,6 +40,11 @@ done
 
 if [ -z "$message" ]; then
   echo "BLOCKER: --message is required" >&2
+  exit 2
+fi
+
+if [ -n "$lifetime_buttons_server_id" ] && [[ ! "$lifetime_buttons_server_id" =~ ^[0-9]+$ ]]; then
+  echo "BLOCKER: --lifetime-buttons requires a numeric Cherry server id" >&2
   exit 2
 fi
 
@@ -64,9 +74,16 @@ if [ -z "$chat_id" ] || [ -z "$token" ]; then
   exit 0
 fi
 
-curl -fsS \
-  --data-urlencode "chat_id=$chat_id" \
-  --data-urlencode "text=$message" \
-  "https://api.telegram.org/bot${token}/sendMessage" >/dev/null
+curl_args=(
+  -fsS
+  --data-urlencode "chat_id=$chat_id"
+  --data-urlencode "text=$message"
+)
+if [ -n "$lifetime_buttons_server_id" ]; then
+  reply_markup="$(printf '{\"inline_keyboard\":[[{\"text\":\"⏱ 240 мин\",\"callback_data\":\"cherry_lifetime_set:240:%s\"},{\"text\":\"⏱ 500 мин\",\"callback_data\":\"cherry_lifetime_set:500:%s\"}],[{\"text\":\"🗓 3 дня\",\"callback_data\":\"cherry_lifetime_set:4320:%s\"}]]}' "$lifetime_buttons_server_id" "$lifetime_buttons_server_id" "$lifetime_buttons_server_id")"
+  curl_args+=(--data-urlencode "reply_markup=$reply_markup")
+fi
+
+curl "${curl_args[@]}" "https://api.telegram.org/bot${token}/sendMessage" >/dev/null
 
 echo "telegram_notify=sent"
