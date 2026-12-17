@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+#
+# hs upgrade -- the whole zero-downtime procedure, one step after another.
+#
+#   hs upgrade --pkg <spare.tar.zst> --tag <jito-tag> [--binary <main-binary>]
+#              [--apt] [--reboot] [--from <step>] [--yes]
+#
+# Steps (resume with --from <step> after fixing whatever stopped a run):
+#   provision   hs spare provision         rent the spare (skipped if one is recorded)
+#   deploy      hs deploy                  install it, snapshot-finder, wait for the tip
+#   to-spare    hs swap to-spare           staked identity -> spare
+#   restart     hs restart [...]           new binary / apt / reboot on the main
+#   to-main     hs swap to-main            staked identity -> main
+#   release     hs spare release           give the spare back
+#
+# Each step asks for confirmation unless --yes. Nothing is retried automatically:
+# a failing step stops the run with the voting state unchanged since the last
+# completed swap, and prints where to resume.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+PKG_ARG=""; TAG_ARG=""; BIN_ARG=""; APT=0; REBOOT=0; FROM=provision; ASSUME_YES=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pkg) PKG_ARG="$2"; shift 2 ;;
+        --tag) TAG_ARG="$2"; shift 2 ;;
+        --binary) BIN_ARG="$2"; shift 2 ;;
+        --apt) APT=1; shift ;;
+        --reboot) REBOOT=1; shift ;;
+        --from) FROM="$2"; shift 2 ;;
+        --yes|-y) ASSUME_YES=1; shift ;;
+        -h|--help) usage ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+load_config; need MAIN
+STEPS=(provision deploy to-spare restart to-main release)
+printf '%s\n' "${STEPS[@]}" | grep -qx "$FROM" || die "unknown step '$FROM' (${STEPS[*]})"
+Y=(); [ "$ASSUME_YES" = 1 ] && Y=(--yes)
+X="$HS_ROOT/libexec"
+started=0
+for s in "${STEPS[@]}"; do
+    [ "$s" = "$FROM" ] && started=1; [ "$started" = 1 ] || continue
+    step "upgrade: $s"
+    trap 'printf "\n%sstopped in step %s%s -- fix it, then: hs upgrade ... --from %s\n" "$RED" "$s" "$RST" "$s"' ERR
+    case "$s" in
+        provision)
+            if [ -n "$SPARE_ID" ]; then say "spare already recorded: $SPARE_ID $SPARE_IP -- skipping"
+            else "$X/hs-spare" provision "${Y[@]}"; load_config; fi ;;
+        deploy)   "$X/hs-deploy" ${PKG_ARG:+--pkg "$PKG_ARG"} ${TAG_ARG:+--tag "$TAG_ARG"} ;;
+        to-spare) "$X/hs-swap" to-spare --dry-run; "$X/hs-swap" to-spare "${Y[@]}" ;;
+        restart)
+            a=(); [ -n "$BIN_ARG" ] && a+=(--binary "$BIN_ARG"); [ "$APT" = 1 ] && a+=(--apt); [ "$REBOOT" = 1 ] && a+=(--reboot)
+            "$X/hs-restart" "${a[@]+"${a[@]}"}" "${Y[@]+"${Y[@]}"}" ;;
+        to-main)  "$X/hs-swap" to-main --dry-run; "$X/hs-swap" to-main "${Y[@]}" ;;
+        release)  "$X/hs-spare" release "${Y[@]}" ;;
+    esac
+    trap - ERR
+done
+step "upgrade complete"
+"$X/hs-status"

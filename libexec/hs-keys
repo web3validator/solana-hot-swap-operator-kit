@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#
+# hs keys -- park the main's tmpfs keys on the spare's tmpfs across a main reboot.
+#
+#   hs keys park       copy MAIN:$KEY_DIR/*            -> SPARE:$PARK_DIR/
+#   hs keys restore    copy SPARE:$PARK_DIR/*          -> MAIN:$KEY_DIR/
+#   hs keys verify     md5 both sides (names, symlinks, contents)
+#   hs keys shred      shred the parked copy on the spare
+#
+# Keys never touch a disk: tar streams through ssh pipes (this host's memory only),
+# and both ends must be tmpfs. Use only while the spare holds the staked identity
+# and the main is about to reboot; shred as soon as they are restored.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+sub="${1:-}"; case "$sub" in -h|--help|"") usage ;; esac
+load_config; need MAIN; [ -n "$SPARE" ] || die "no spare recorded"
+
+is_tmpfs() { on "$1" "mountpoint -q '$2' && [ \"\$(stat -fc %T '$2')\" = tmpfs ]"; }
+sums() {   # sums <host> <dir>
+    on "$1" "cd '$2' && find . -maxdepth 1 \\( -type f -o -type l \\) -printf '%p %l\n' | sort; \
+        find . -maxdepth 1 -type f -exec md5sum {} + | sort -k2"
+}
+verify() {
+    local a b; a="$(sums "$MAIN" "$KEY_DIR")"; b="$(sums "$SPARE" "$PARK_DIR")"
+    sed -E 's/^[0-9a-f]{32}/<md5>/; s/^/  main   /' <<<"$a"
+    if [ "$a" = "$b" ]; then log "  ${GRN}MATCH${RST}"; else log "  ${RED}MISMATCH${RST}"; sed 's/^/  spare  /' <<<"$b" | sed -E 's/[0-9a-f]{32}/<md5>/'; return 1; fi
+}
+
+case "$sub" in
+park)
+    is_tmpfs "$SPARE" "$KEY_DIR" || die "spare $KEY_DIR is not a tmpfs mount"
+    on "$SPARE" "test ! -e '$PARK_DIR'" || die "spare already has $PARK_DIR -- verify/restore or shred it first"
+    on "$SPARE" "mkdir -m 700 '$PARK_DIR'"
+    on "$MAIN" "cd '$KEY_DIR' && tar -cf - -- *" | on "$SPARE" "tar -C '$PARK_DIR' -xpf -"
+    verify ;;
+restore)
+    is_tmpfs "$MAIN" "$KEY_DIR" || die "main $KEY_DIR is not a tmpfs mount"
+    on "$SPARE" "test -d '$PARK_DIR'" || die "nothing parked on the spare"
+    on "$SPARE" "cd '$PARK_DIR' && tar -cf - -- *" | on "$MAIN" "tar -C '$KEY_DIR' -xpf -"
+    verify ;;
+verify) verify ;;
+shred)
+    on "$SPARE" "test -d '$PARK_DIR'" || { log "nothing parked"; exit 0; }
+    on "$SPARE" "find '$PARK_DIR' -type f -exec shred -u {} + ; rm -rf '$PARK_DIR'; ls -la '$KEY_DIR'"
+    say "parked copy shredded" ;;
+*) usage 1 ;;
+esac

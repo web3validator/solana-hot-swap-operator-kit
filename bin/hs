@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#
+# hs -- Solana validator hot-swap toolkit (Agave / Jito-Solana, Frankendancer).
+#
+# Usage: hs <command> [options]        hs <command> --help for details
+#
+#   build     build a portable spare tarball + a CPU-tuned binary for the main
+#   spare     rent / inspect / release the temporary bare-metal spare (Cherry Servers)
+#   deploy    install the spare from a prebuilt tarball and sync it to the tip
+#   swap      move the staked identity between two hosts (pre-flight, dry run, verify)
+#   keys      park the main's tmpfs keys on the spare's tmpfs around a reboot
+#   restart   upgrade/restart the main while the spare votes (optional apt + reboot)
+#   upgrade   the whole procedure end to end: spare -> swap -> restart -> swap back -> release
+#   status    one-screen view of main, spare and the staked identity
+#
+# Config: hotswap.env (see hotswap.env.example); override with HOTSWAP_ENV=/path.
+
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+    build|spare|deploy|swap|keys|restart|upgrade|status) exec "$ROOT/libexec/hs-$cmd" "$@" ;;
+    ""|-h|--help|help) sed -n '3,/^$/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^$/d' ;;
+    *) echo "hs: unknown command '$cmd' (hs --help)" >&2; exit 2 ;;
+esac

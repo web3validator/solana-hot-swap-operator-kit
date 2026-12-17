@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+#
+# hs spare -- the temporary bare-metal spare on Cherry Servers.
+#
+#   hs spare stock                 in-stock regions for CHERRY_PLANS (no changes)
+#   hs spare provision [--yes]     order ONE hourly server: first plan/region with stock,
+#                                  wait until it is deployed and ssh answers
+#   hs spare status                our server(s): id, status, plan, region, ip
+#   hs spare release [--yes]       delete our server (tag-matched, never by id argument)
+#   hs spare adopt <id>            record an existing tagged server as the current spare
+#
+# Only servers carrying tag purpose=$CHERRY_TAG are ever listed as ours, released
+# or counted; anything else in the project is invisible to this tool. provision
+# refuses while one of ours exists, so a retry loop cannot buy a rack.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+ASSUME_YES=0; sub="${1:-}"; [ $# -gt 0 ] && shift
+args=()
+for a in "$@"; do case "$a" in --yes|-y) ASSUME_YES=1 ;; -h|--help) usage ;; *) args+=("$a") ;; esac; done
+[ -n "$sub" ] || usage 1
+load_config
+: "${CHERRY_API:=https://api.cherryservers.com/v1}"
+: "${CHERRY_IMAGE:=ubuntu_24_04_64bit}"
+: "${CHERRY_HOSTNAME:=solana-hotswap}"
+: "${CHERRY_TAG:=solana-hotswap}"
+: "${CHERRY_PLANS:=amd-epyc-9275f amd-threadripper-pro-7975wx amd-threadripper-pro-7965wx}"
+: "${CHERRY_REGIONS:=}"
+if [ -z "${CHERRY_API_TOKEN:-}" ] && [ -n "${CHERRY_API_TOKEN_FILE:-}" ]; then
+    CHERRY_API_TOKEN="$(cat "$CHERRY_API_TOKEN_FILE")"
+fi
+need CHERRY_API_TOKEN CHERRY_PROJECT_ID
+
+api() {   # api <METHOD> <path> [json-body]
+    local out code
+    out="$(curl -sS -m 60 -w '\n%{http_code}' -X "$1" "$CHERRY_API/${2#/}" \
+        -H "Authorization: Bearer $CHERRY_API_TOKEN" -H 'Content-Type: application/json' \
+        ${3:+--data "$3"})" || die "Cherry API $1 $2: request failed"
+    code="${out##*$'\n'}"; out="${out%$'\n'*}"
+    case "$code" in 2??) printf '%s' "$out" ;; *) die "Cherry API $1 $2: HTTP $code $(printf '%s' "$out" | head -c 400)" ;; esac
+}
+
+# Our servers as "id status plan region ip" lines.
+JQ_IP='([.ip_addresses[]? | select(.type == "primary-ip") | .address] + [.ip_addresses[]?.address] | map(select(. != null)) | .[0]) // "-"'
+ours() {
+    api GET "projects/$CHERRY_PROJECT_ID/servers" | jq -r --arg tag "$CHERRY_TAG" "
+        (if type == \"array\" then . else (.data // .servers // []) end)[] |
+        select(.tags.purpose == \$tag) |
+        \"\(.id) \(.status // .state // \"-\") \(.plan.slug // .plan.name // \"-\") \(.region.slug // .region.name // \"-\") \($JQ_IP)\""
+}
+server() { api GET "servers/$1"; }
+server_ip() { jq -r "$JQ_IP" <<<"$1"; }
+
+# "plan region qty price" for every in-stock combination, in preference order.
+stock() {
+    local plans; plans="$(api GET 'plans?type[]=baremetal')"
+    local p
+    for p in $CHERRY_PLANS; do
+        jq -r --arg p "$p" --arg regs "$CHERRY_REGIONS" '
+            .[] | select(.slug == $p) |
+            ([.pricing[]? | select(.unit == "Hourly") | .price] | .[0] // "?") as $price |
+            ($regs | split(" ") | map(select(. != ""))) as $pref |
+            [.available_regions[]? | select((.stock_qty // 0) > 0)] |
+            (if ($pref | length) > 0
+             then [ $pref[] as $r | .[] | select(.slug == $r) ]
+             else . end)[] |
+            "\($p) \(.slug) \(.stock_qty) \($price)"' <<<"$plans"
+    done
+}
+
+# Cherry hint for the Jito BAM region closest to a Cherry region.
+bam_region_for() {
+    case "$1" in
+        LT-Siauliai) echo sqq ;; DE-Frankfurt) echo frankfurt ;; NL-Amsterdam|SE-Stockholm) echo amsterdam ;;
+        US-Chicago) echo ny ;; JP-Tokyo) echo tokyo ;; SG-Singapore) echo singapore ;; *) echo frankfurt ;;
+    esac
+}
+
+case "$sub" in
+stock)
+    s="$(stock)"
+    [ -n "$s" ] || { log "nothing in stock for: $CHERRY_PLANS${CHERRY_REGIONS:+ in $CHERRY_REGIONS}"; exit 1; }
+    printf '%-32s %-14s %5s %8s\n' PLAN REGION QTY USD/h; printf '%-32s %-14s %5s %8s\n' $s
+    ;;
+
+status)
+    s="$(ours)"
+    if [ -z "$s" ]; then log "no server of ours (tag purpose=$CHERRY_TAG)"; else
+        printf '%-10s %-12s %-30s %-14s %s\n' ID STATUS PLAN REGION IP; printf '%-10s %-12s %-30s %-14s %s\n' $s; fi
+    if [ -n "$SPARE_ID" ]; then log "recorded spare: id=$SPARE_ID ip=$SPARE_IP ($SPARE_STATE)"; fi
+    ;;
+
+adopt)
+    id="${args[0]:-}"; [ -n "$id" ] || die "usage: hs spare adopt <id>"
+    line="$(ours | awk -v id="$id" '$1==id')"; [ -n "$line" ] || die "server $id is not ours (tag purpose=$CHERRY_TAG)"
+    set -- $line; save_spare "$1" "$5" "$4"; log "recorded spare id=$1 ip=$5"
+    ;;
+
+provision)
+    existing="$(ours)"
+    [ -z "$existing" ] || die "one of ours already exists -- release or adopt it first:"$'\n'"$existing"
+    need CHERRY_SSH_KEY_IDS
+    pick="$(stock | head -1)"
+    [ -n "$pick" ] || die "nothing in stock for: $CHERRY_PLANS${CHERRY_REGIONS:+ in $CHERRY_REGIONS} (hs spare stock)"
+    read -r plan region qty price <<<"$pick"
+    log "order: $plan in $region (stock $qty, \$$price/h), image $CHERRY_IMAGE, tag purpose=$CHERRY_TAG"
+    [ "$plan" = "${CHERRY_PLANS%% *}" ] || warn "first-choice plan ${CHERRY_PLANS%% *} is out of stock; falling back to $plan"
+    log "suggested BAM_REGION for $region: $(bam_region_for "$region")"
+    confirm ORDER "This rents a paid hourly server until 'hs spare release'."
+    body="$(jq -nc --arg plan "$plan" --arg region "$region" --arg image "$CHERRY_IMAGE" \
+        --arg host "$CHERRY_HOSTNAME" --arg tag "$CHERRY_TAG" --arg keys "$CHERRY_SSH_KEY_IDS" '
+        {plan:$plan, region:$region, image:$image, hostname:$host, cycle:"hourly", spot_market:false,
+         ssh_keys: ($keys | gsub(","; " ") | split(" ") | map(select(. != "") | tonumber)),
+         tags: {purpose:$tag, created_by:"solana-hot-swap-operator-kit"}}')"
+    resp="$(api POST "projects/$CHERRY_PROJECT_ID/servers" "$body")"
+    id="$(jq -r '.id // .server.id // empty' <<<"$resp")"; [ -n "$id" ] || die "no server id in the response"
+    say "ordered server $id; waiting for an IP and status=deployed (usually 10-15 min)"
+    ip=""; last=""
+    for _ in $(seq 1 180); do
+        s="$(server "$id")"; st="$(jq -r '.status // .state // "?"' <<<"$s")"; ip="$(server_ip "$s")"
+        [ "$st" != "$last" ] && { say "status $st${ip:+, ip $ip}"; last="$st"; }
+        [ -n "$ip" ] && [ "$ip" != "-" ] && save_spare "$id" "$ip" "$region"
+        case "$st" in deployed|active) break ;; failed|error|terminated) die "server $id: status $st" ;; esac
+        sleep 20
+    done
+    case "$last" in deployed|active) ;; *) die "server $id not deployed after 60 min (still recorded: hs spare status)" ;; esac
+    # The installer answered ssh with a different host key while deploying.
+    forget_host_key "$ip"
+    for _ in $(seq 1 30); do timeout 5 bash -c "</dev/tcp/$ip/22" 2>/dev/null && break; sleep 10; done
+    say "spare ready: id=$id ip=$ip  (BAM_REGION hint: $(bam_region_for "$region"))"
+    ;;
+
+release)
+    s="$(ours)"; [ -n "$s" ] || { log "nothing of ours to release"; forget_spare; exit 0; }
+    [ "$(wc -l <<<"$s")" -eq 1 ] || die "more than one server carries our tag -- release by hand:"$'\n'"$s"
+    set -- $s; id="$1"; ip="$5"
+    log "release: server $id ($3, $4, $ip)"
+    if [ -n "${MAIN:-}" ]; then
+        g="$(gossip_dump)"; k="$(gossip_id_at "$g" "$ip")"; staked="$(on "$MAIN" "$AGAVE_BIN/solana address -k $STAKED_KEY" 2>/dev/null || true)"
+        [ -n "$staked" ] && [ "$k" = "$staked" ] && die "the spare $ip is advertising the STAKED identity -- swap back first"
+    fi
+    if on "$SPARE_USER@$ip" "test -e $PARK_DIR" 2>/dev/null; then
+        die "the main's keys are still parked on the spare ($PARK_DIR) -- hs keys restore / hs keys shred first"
+    fi
+    confirm RELEASE "Deleting server $id destroys its disks."
+    api DELETE "servers/$id" >/dev/null
+    forget_spare; forget_host_key "$ip"
+    say "released $id"
+    ;;
+
+*) usage 1 ;;
+esac
