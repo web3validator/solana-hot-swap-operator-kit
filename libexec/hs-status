@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+#
+# hs status -- main, spare and the staked identity on one screen (read-only).
+#
+#   hs status
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+case "${1:-}" in -h|--help) usage ;; esac
+load_config; need MAIN
+
+STAKED="$(on "$MAIN" "$AGAVE_BIN/solana address -k $STAKED_KEY" 2>/dev/null || true)"
+G="$(gossip_dump)"
+host_row() {   # host_row <label> <user@host>
+    local h="$2" v a s act lag="" node clu
+    v="$(on "$h" "$AGAVE_BIN/agave-validator --version 2>/dev/null | cut -d' ' -f2-3" 2>/dev/null || echo '?')"
+    act="$(on "$h" "systemctl is-active $VALIDATOR_SERVICE" 2>/dev/null || echo unreachable)"
+    a="$(gossip_id_at "$G" "$(host_ip "$h")")"
+    node="$(host_slot "$h")"; clu="$(cluster_slot || true)"
+    [ -n "$node" ] && [ -n "$clu" ] && lag="lag $((clu - node))"
+    s="unstaked"; [ -n "$STAKED" ] && [ "$a" = "$STAKED" ] && s="${GRN}STAKED / voting${RST}"
+    printf '  %-6s %-22s %-10s %-34s %-10s %b\n' "$1" "$(host_ip "$h")" "$act" "$v" "$lag" "$s"
+    [ "$1" = main ] && on "$h" "ls /etc/systemd/system/$VALIDATOR_SERVICE.service.d/95-hotswap-* 2>/dev/null" | sed 's/^/         leftover drop-in: /' || true
+}
+step "hosts"
+host_row main "$MAIN"
+if [ -n "$SPARE" ]; then host_row spare "$SPARE"; else log "  spare  (none recorded)"; fi
+step "staked identity"
+if [ -n "$STAKED" ]; then
+    set -- $(validator_line "$STAKED")
+    log "  $STAKED  delinquent=${1:-?} lastVote=${2:-?} at $(gossip_ip_of "$G" "$STAKED")"
+else
+    log "  cannot read $STAKED_KEY on the main"
+fi
+log "  cluster delinquent stake: $(delinquent_stake_pct)%"

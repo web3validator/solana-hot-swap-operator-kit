@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+#
+# hs deploy -- turn the rented server into an unstaked hot spare at the cluster tip.
+#
+#   hs deploy [--pkg <tarball>] [--tag <jito-tag>] [--stage <stage>]
+#
+# Stages (default: all = upload setup harden snapshot watch):
+#   upload    copy the binary tarball, the setup script, the spare identity and the
+#             operator ssh keys to root@spare (sha256-checked)
+#   setup     run solana-validator-setup/jito-full-setup.sh in FAST mode, detached:
+#             keys only in tmpfs, no apt upgrade, no reboot, validator started
+#             WITHOUT --authorized-voter (the staked key never lands on the spare)
+#   harden    ufw exemptions for the main and this control host (ufw limits ssh)
+#   snapshot  stop the validator, fetch a snapshot with solana-snapshot-finder
+#             (agave's own pick is often a 40 MB/s peer; the finder found 200 MB/s),
+#             start it again. Skip with SNAPSHOT_FINDER=false.
+#   watch     wait until the spare is within 50 slots of the cluster
+#
+# Defaults come from hotswap.env: PKG, JITO_TAG, SETUP_SCRIPT, SPARE_IDENTITY,
+# OPERATOR_KEYS, VOTE_ACCOUNT, BAM_REGION (auto from the Cherry region), COMMISSION_BPS.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+STAGE=all
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pkg) PKG_ARG="$2"; shift 2 ;;
+        --tag) TAG_ARG="$2"; shift 2 ;;
+        --stage) STAGE="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+load_config
+PKG="${PKG_ARG:-${PKG:-}}"; JITO_TAG="${TAG_ARG:-${JITO_TAG:-}}"
+: "${NETWORK:=mainnet}" "${COMMISSION_BPS:=0}" "${SNAPSHOT_FINDER:=true}"
+: "${SNAPSHOT_FINDER_REPO:=https://github.com/web3validator/solana-snapshot-finder.git}"
+: "${SETUP_SCRIPT_URL:=https://raw.githubusercontent.com/web3validator/solana-validator-setup/main/jito-full-setup.sh}"
+: "${SPARE_ROOT_KEY:=${SSH_KEY:-}}"
+[ -n "$SPARE_IP" ] || die "no spare recorded -- hs spare provision (or hs spare adopt <id>)"
+if [ -z "${BAM_REGION:-}" ]; then
+    case "${SPARE_REGION:-}" in
+        LT-Siauliai) BAM_REGION=sqq ;; NL-Amsterdam|SE-Stockholm) BAM_REGION=amsterdam ;; US-Chicago) BAM_REGION=ny ;;
+        JP-Tokyo) BAM_REGION=tokyo ;; SG-Singapore) BAM_REGION=singapore ;; *) BAM_REGION=frankfurt ;;
+    esac
+fi
+ROOT_HOST="root@$SPARE_IP"
+rssh() { ssh "${HS_SSH_OPTS[@]}" -o StrictHostKeyChecking=accept-new ${SPARE_ROOT_KEY:+-i "$SPARE_ROOT_KEY"} "$ROOT_HOST" "$@"; }
+rscp() { scp "${HS_SSH_OPTS[@]}" -o StrictHostKeyChecking=accept-new ${SPARE_ROOT_KEY:+-i "$SPARE_ROOT_KEY"} -q "$@"; }
+SETUP_LOG=/root/hs-setup.log
+
+stage_upload() {
+    need PKG JITO_TAG SPARE_IDENTITY OPERATOR_KEYS
+    [ -r "$PKG" ] && [ -r "$SPARE_IDENTITY" ] && [ -r "$OPERATOR_KEYS" ] || die "missing one of: $PKG $SPARE_IDENTITY $OPERATOR_KEYS"
+    local setup="${SETUP_SCRIPT:-}" tmp=""
+    if [ -z "$setup" ]; then
+        tmp="$(mktemp)"; curl -fsSL -m 60 -o "$tmp" "$SETUP_SCRIPT_URL" || die "cannot fetch $SETUP_SCRIPT_URL"
+        setup="$tmp"
+    fi
+    grep -q 'FAST' "$setup" || die "$setup has no FAST mode -- needs solana-validator-setup with the hot-swap spare changes"
+    rssh true 2>/dev/null || die "root ssh to $SPARE_IP failed (setup already ran? then --stage watch)"
+    say "upload: $(basename "$PKG") ($(du -h "$PKG" | cut -f1)), setup script, spare identity, $(grep -cE '^(ssh-|ecdsa-)' "$OPERATOR_KEYS") operator key(s)"
+    rscp "$PKG" "$ROOT_HOST:/root/validator.tar.zst"
+    rscp "$setup" "$ROOT_HOST:/root/jito-full-setup.sh"
+    rscp "$OPERATOR_KEYS" "$ROOT_HOST:/root/opkeys"
+    rscp "$SPARE_IDENTITY" "$ROOT_HOST:/root/spare-identity.json"
+    [ -n "$tmp" ] && rm -f "$tmp"
+    rssh "chmod 600 /root/spare-identity.json /root/opkeys"
+    local want got; want="$(sha256sum "$PKG" | cut -d' ' -f1)"; got="$(rssh "sha256sum /root/validator.tar.zst | cut -d' ' -f1")"
+    [ "$want" = "$got" ] || die "package checksum mismatch after upload"
+    say "upload: done, sha256 ${want:0:16}… verified"
+}
+
+stage_setup() {
+    need JITO_TAG VOTE_ACCOUNT
+    rssh true 2>/dev/null || die "root ssh to $SPARE_IP failed (setup already ran?)"
+    say "setup: jito-full-setup.sh $JITO_TAG $NETWORK (FAST, keys in tmpfs, BAM $BAM_REGION, commission $COMMISSION_BPS bps)"
+    # Detached: the script restarts sshd and resets ufw, either may drop this session.
+    rssh "cd /root && nohup setsid env JITO_PREBUILT=/root/validator.tar.zst FAST=true \
+        KEY_DIR=$KEY_DIR IDENTITY_FILE=/root/spare-identity.json VOTE_ACCOUNT=$VOTE_ACCOUNT \
+        AUTHORIZED_KEYS_FILE=/root/opkeys BAM_REGION=$BAM_REGION COMMISSION_BPS=$COMMISSION_BPS \
+        DZ_MULTICAST=${DZ_MULTICAST:-false} bash /root/jito-full-setup.sh $JITO_TAG $NETWORK \
+        > $SETUP_LOG 2>&1 < /dev/null &"
+    local n=0 last="" line
+    while :; do
+        sleep 10; n=$((n + 1)); [ $n -le 120 ] || die "setup did not finish in 20 minutes ($SETUP_LOG on the spare)"
+        # Root login is closed once the operator keys are in; continue as the validator user.
+        line="$(rssh "grep -aE 'STEP [0-9]+b?:|ERROR|FAST: starting' $SETUP_LOG | tail -1" 2>/dev/null \
+             || on "$SPARE" "sudo -n grep -aE 'STEP [0-9]+b?:|ERROR|FAST: starting' $SETUP_LOG | tail -1" 2>/dev/null || true)"
+        line="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$line")"
+        [ -n "$line" ] && [ "$line" != "$last" ] && { say "  $line"; last="$line"; }
+        case "$line" in *ERROR*) on "$SPARE" "sudo -n tail -30 $SETUP_LOG" >&2 || true; die "setup failed" ;; *"FAST: starting"*) break ;; esac
+    done
+    sleep 8
+    say "setup: $(on "$SPARE" "systemctl is-active $VALIDATOR_SERVICE"); $(on "$SPARE" "$AGAVE_BIN/agave-validator --version")"
+    on "$SPARE" "! grep -q -- --authorized-voter /etc/systemd/system/$VALIDATOR_SERVICE.service" \
+        || die "the spare unit has --authorized-voter -- it must start unstaked"
+}
+
+stage_harden() {
+    local me main_ip; me="$(on "$SPARE" 'echo ${SSH_CLIENT%% *}')"; main_ip="$(host_ip "${MAIN:-}")"
+    local ip
+    for ip in $me $main_ip ${ADMIN_IPS:-}; do
+        on "$SPARE" "sudo -n ufw status | grep -q '^Anywhere.*ALLOW IN.*$ip\b' || sudo -n ufw insert 1 allow from $ip >/dev/null"
+        say "harden: ufw allows $ip"
+    done
+    [ -z "${SPARE_SYSCTL:-}" ] || { on "$SPARE" "printf '%s\n' $SPARE_SYSCTL | sudo -n tee /etc/sysctl.d/90-hotswap.conf >/dev/null && sudo -n sysctl -q -p /etc/sysctl.d/90-hotswap.conf"; say "harden: sysctl $SPARE_SYSCTL"; }
+}
+
+stage_snapshot() {
+    [ "$SNAPSHOT_FINDER" = true ] || { say "snapshot: SNAPSHOT_FINDER=false, agave fetches its own"; return 0; }
+    local snaps; snaps="$(unit_arg "$SPARE" --snapshots)"; snaps="${snaps:-/mnt/snapshots}"
+    say "snapshot: stopping the validator, finder -> $snaps"
+    on "$SPARE" "set -e; sudo -n systemctl stop $VALIDATOR_SERVICE
+        rm -rf $snaps/remote/* $snaps/snapshots/* $snaps/snapshot-* $snaps/incremental-snapshot-* $snaps/tmp-* 2>/dev/null || true
+        command -v git >/dev/null && dpkg -s python3-venv >/dev/null 2>&1 || sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3-venv >/dev/null
+        rm -rf ~/solana-snapshot-finder && git clone -q $SNAPSHOT_FINDER_REPO ~/solana-snapshot-finder
+        cd ~/solana-snapshot-finder && python3 -m venv venv && ./venv/bin/pip install -q -r requirements.txt"
+    # Detached on the spare; polled by file, not by pgrep -f (which matches its own shell).
+    on "$SPARE" "rm -f ~/finder.rc; cd ~/solana-snapshot-finder && nohup setsid sh -c './venv/bin/python3 snapshot-finder.py --snapshot_path $snaps \
+        --with_private_rpc --num_of_retries 100 ${SNAPSHOT_FINDER_ARGS:-}; echo \$? > ~/finder.rc' > ~/finder.log 2>&1 < /dev/null &"
+    local n=0 rc
+    while :; do
+        sleep 20; n=$((n + 1)); [ $n -le 135 ] || die "snapshot-finder still running after 45 min (~/finder.log on the spare)"
+        rc="$(on "$SPARE" 'cat ~/finder.rc 2>/dev/null' || true)"
+        [ -n "$rc" ] && break
+        say "  $(on "$SPARE" "tr '\r' '\n' < ~/finder.log | grep -aE '[0-9]+%' | tail -1 | tr -s ' ' | cut -c1-100" || true)"
+    done
+    [ "$rc" = 0 ] || { on "$SPARE" 'tail -20 ~/finder.log' >&2; warn "snapshot-finder failed (rc $rc); agave will fetch its own"; }
+    on "$SPARE" "ls -la $snaps | grep -E 'snapshot-' || true"
+    on "$SPARE" "sudo -n systemctl start $VALIDATOR_SERVICE"
+    say "snapshot: validator started"
+}
+
+stage_watch() { say "watch: waiting for the spare to reach the tip"; wait_caught_up "$SPARE" 50; say "watch: at the tip"; }
+
+case "$STAGE" in
+    upload) stage_upload ;; setup) stage_setup ;; harden) stage_harden ;;
+    snapshot) stage_snapshot ;; watch) stage_watch ;;
+    all) stage_upload; stage_setup; stage_harden; stage_snapshot; stage_watch ;;
+    *) die "unknown stage: $STAGE" ;;
+esac

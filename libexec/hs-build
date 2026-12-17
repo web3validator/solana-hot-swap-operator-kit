@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# hs build -- build Jito-Solana (or Agave) from a tag on THIS host, never on the main.
+#
+#   hs build <tag> [--repo <git-url>] [--patch <file>]... [--prepare <script>] [--no-main-cpu]
+#
+# Produces in $ARTIFACTS_DIR:
+#   <name>-<src8>.tar.zst       portable build (x86-64-v2) of agave-validator, solana,
+#                               solana-keygen, agave-watchtower -- for the spare
+#   agave-validator-<name>-<src8>-<cpu>
+#                               agave-validator tuned for the main's CPU
+#                               (MAIN_TARGET_CPU, e.g. znver5) unless --no-main-cpu
+#
+#   --patch <file>    git am a patch on top of the tag (repeatable, applied in order)
+#   --prepare <file>  run a script inside the worktree after the patches (e.g. clone
+#                     a vendored dependency an urgent patch expects); verify hashes there
+#
+# Runs at reduced priority (BUILD_CPUS, BUILD_JOBS, nice 19, ionice idle). The
+# version string of the result must carry the worktree's commit, or it fails.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+TAG="${1:-}"; case "$TAG" in ""|-h|--help) usage ;; esac; shift
+REPO="https://github.com/jito-foundation/jito-solana"; PATCHES=(); PREPARE=""; MAIN_CPU=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) REPO="$2"; shift 2 ;;
+        --patch) PATCHES+=("$(readlink -f "$2")"); shift 2 ;;
+        --prepare) PREPARE="$(readlink -f "$2")"; shift 2 ;;
+        --no-main-cpu) MAIN_CPU=0; shift ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+load_config
+: "${BUILD_DIR:=$HOME/solana-hotswap-build}" "${BUILD_JOBS:=$(( $(nproc) / 2 ))}" "${BUILD_CPUS:=}"
+: "${MAIN_TARGET_CPU:=}" "${MAIN_TARGET_FEATURES:=}"
+# "native" here would mean THIS host's CPU, not the main's: require an explicit name.
+[ "$MAIN_TARGET_CPU" = native ] && die "MAIN_TARGET_CPU=native would tune for the build host; name the main's CPU (e.g. znver5)"
+[ -n "$MAIN_TARGET_CPU" ] || { [ "$MAIN_CPU" = 1 ] && warn "MAIN_TARGET_CPU not set: building the portable package only"; MAIN_CPU=0; }
+command -v cargo >/dev/null || die "cargo not found (rustup)"
+mkdir -p "$BUILD_DIR" "$ARTIFACTS_DIR"
+
+NAME="$TAG"; [ ${#PATCHES[@]} -gt 0 ] && NAME="$TAG-patched"
+CLONE="$BUILD_DIR/src"; SRC="$BUILD_DIR/$NAME"
+LOGS="$BUILD_DIR/logs-$NAME-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$LOGS"
+STATUS="$LOGS/STATUS"
+note() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$STATUS"; }
+fail() { note "FAILED at $1"; exit 1; }
+
+[ -d "$CLONE/.git" ] || git clone -q --filter=blob:none "$REPO" "$CLONE" || fail clone
+git -C "$CLONE" fetch -q origin tag "$TAG" --no-recurse-submodules || fail fetch-tag
+BASE="$(git -C "$CLONE" rev-parse "$TAG^{commit}")"
+if [ ! -d "$SRC" ]; then
+    git -C "$CLONE" worktree add -q --detach "$SRC" "$TAG" || fail worktree
+    git -C "$SRC" submodule update --init -q || fail submodules
+    for p in "${PATCHES[@]+"${PATCHES[@]}"}"; do
+        note "patch $(basename "$p") sha256 $(sha256sum "$p" | cut -c1-16)"
+        git -C "$SRC" -c user.name=hs-build -c user.email=hs-build@localhost am -q "$p" || fail "git am $(basename "$p")"
+    done
+    if [ -n "$PREPARE" ]; then note "prepare $(basename "$PREPARE")"; (cd "$SRC" && bash "$PREPARE") || fail prepare; fi
+fi
+[ "$(git -C "$SRC" rev-list -n1 HEAD~${#PATCHES[@]})" = "$BASE" ] || fail "worktree $SRC is not $TAG + ${#PATCHES[@]} patch(es) -- remove it and retry"
+[ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ] || fail "worktree has uncommitted changes"
+HEAD="$(git -C "$SRC" rev-parse --short=8 HEAD)"; note "src $HEAD ($TAG + ${#PATCHES[@]} patch(es))"
+
+export CARGO_BUILD_JOBS="$BUILD_JOBS"
+LIM=(nice -n 19 ionice -c3); [ -n "$BUILD_CPUS" ] && LIM=(taskset -c "$BUILD_CPUS" "${LIM[@]}")
+build() { local n=$1; shift; note "START $n"; (cd "$SRC" && "${LIM[@]}" env "$@" > "$LOGS/$n.log" 2>&1); local rc=$?; note "END $n rc=$rc"; return $rc; }
+
+build portable-validator RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --locked --profile release -p agave-validator --bin agave-validator || fail portable-validator
+build portable-tools RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --locked --profile release \
+    -p solana-cli --bin solana -p solana-keygen --bin solana-keygen -p agave-watchtower --bin agave-watchtower || fail portable-tools
+B="$SRC/target/release"; VER="$("$B/agave-validator" --version)"; note "$VER"
+case "$VER" in *"src:$HEAD"*) ;; *) fail "version string does not carry src:$HEAD" ;; esac
+PKG="$ARTIFACTS_DIR/$NAME-$HEAD.tar.zst"
+tar --zstd -C "$B" -cf "$PKG" agave-validator solana solana-keygen agave-watchtower && chmod 600 "$PKG" \
+    && sha256sum "$PKG" > "$PKG.sha256" || fail package
+note "PKG $PKG"
+
+if [ "$MAIN_CPU" = 1 ]; then
+    RF="-C target-cpu=$MAIN_TARGET_CPU${MAIN_TARGET_FEATURES:+ -C target-feature=$MAIN_TARGET_FEATURES}"
+    # --target keeps RUSTFLAGS off build scripts and proc macros, which run on this host.
+    build main-validator CARGO_TARGET_DIR="$SRC.target-main" RUSTFLAGS="$RF" \
+        cargo build --locked --target x86_64-unknown-linux-gnu --profile release -p agave-validator --bin agave-validator || fail main-validator
+    Z="$ARTIFACTS_DIR/agave-validator-$NAME-$HEAD-$MAIN_TARGET_CPU"
+    cp "$SRC.target-main/x86_64-unknown-linux-gnu/release/agave-validator" "$Z" && sha256sum "$Z" > "$Z.sha256" || fail copy
+    note "MAIN $Z ($RF)"
+fi
+note "ALL DONE"
+printf '\nPKG=%s\nJITO_TAG=%s\n%s\n' "$PKG" "$TAG" "${Z:+MAIN_BINARY=$Z}"

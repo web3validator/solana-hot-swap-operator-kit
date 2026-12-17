@@ -1,8 +1,8 @@
-PYTHON ?= python3
+SCRIPTS := bin/hs lib/common.sh $(wildcard libexec/hs-*)
 
 .PHONY: check
 check:
-	$(PYTHON) -m py_compile solana_validator_hotswap/*.py scripts/*.py
-	bash -n scripts/*.sh
-	if command -v node >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' >/dev/null 2>&1; then node --check relay/openclaw-codex-relay.mjs; fi
-	$(PYTHON) scripts/redaction-check.py .
+	@for f in $(SCRIPTS); do bash -n $$f || exit 1; done
+	shellcheck -x -P SCRIPTDIR -S warning $(SCRIPTS)
+	@! grep -rnE '([0-9]{1,3}\.){3}[0-9]{1,3}' bin lib libexec | grep -vE '127\.0\.0\.1|203\.0\.113\.' || (echo "hardcoded IP above"; exit 1)
+	@echo ok

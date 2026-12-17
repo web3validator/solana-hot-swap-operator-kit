@@ -1,0 +1,4 @@
+# ASSUME_YES/SPARE are read by lib/common.sh; word splitting of space-separated
+# values (set -- $(...), $s in printf) is intentional throughout.
+disable=SC2034,SC2046,SC2086
+external-sources=true

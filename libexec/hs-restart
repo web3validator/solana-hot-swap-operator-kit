@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+#
+# hs restart -- upgrade / restart the MAIN while the spare holds the staked identity.
+#
+#   hs restart [--binary <file>] [--apt] [--reboot] [--yes]
+#
+#   --binary <file>  install this agave-validator on the main (kept as
+#                    $AGAVE_BIN/agave-validator.<name> for rollback; parse-tested
+#                    against the unit's full command line; setcap for XDP)
+#   --apt            apt-get full-upgrade while the validator waits for its exit
+#                    snapshot (needrestart suspended)
+#   --reboot         reboot the main: its tmpfs keys are parked on the spare's tmpfs
+#                    first (hs keys), restored and md5-verified after the boot, then
+#                    the parked copy is shredded
+#
+# Refuses to run while the main advertises the staked identity (swap to the spare
+# first). The restart uses a one-off drop-in with --no-snapshot-fetch so the main
+# boots from its own fastboot snapshot (2-3 min) instead of downloading one; the
+# drop-in is removed once the main is back at the tip.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+BINARY=""; APT=0; REBOOT=0; ASSUME_YES=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binary) BINARY="$2"; shift 2 ;;
+        --apt) APT=1; shift ;;
+        --reboot) REBOOT=1; shift ;;
+        --yes|-y) ASSUME_YES=1; shift ;;
+        -h|--help) usage ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+load_config; need MAIN
+: "${MAX_DELINQUENT_PCT:=5}"
+SVC="$VALIDATOR_SERVICE"
+DROPIN_DIR="/etc/systemd/system/$SVC.service.d"; DROPIN="$DROPIN_DIR/95-hotswap-no-snapshot-fetch.conf"
+RUNTIME_DROPIN="/run/systemd/system/$SVC.service.d/60-hotswap-norestart.conf"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+
+# ------------------------------------------------------------------ pre-flight
+step "pre-flight"
+on "$MAIN" true || die "cannot reach $MAIN"
+STAKED="$(on "$MAIN" "$AGAVE_BIN/solana address -k $STAKED_KEY" 2>/dev/null || true)"
+[ -n "$STAKED" ] || die "cannot read $STAKED_KEY on the main"
+G="$(gossip_dump)"
+AT_MAIN="$(gossip_id_at "$G" "$(host_ip "$MAIN")")"; STAKED_AT="$(gossip_ip_of "$G" "$STAKED")"
+[ "$AT_MAIN" != "$STAKED" ] || die "the main is advertising the staked identity -- hs swap to-spare first"
+ok "main advertises ${AT_MAIN:-nothing} (not the staked identity)"
+[ -n "$STAKED_AT" ] && ok "staked identity is at $STAKED_AT" || bad "staked identity not visible in gossip"
+set -- $(validator_line "$STAKED")
+case "${1:-}" in False|false) ok "staked identity voting (lastVote $2)" ;; *) bad "staked identity is delinquent or missing -- fix the spare first" ;; esac
+D="$(delinquent_stake_pct)"
+awk -v d="$D" -v m="$MAX_DELINQUENT_PCT" 'BEGIN{exit !(d < m)}' && ok "cluster delinquent stake $D% (< $MAX_DELINQUENT_PCT%)" \
+    || bad "cluster delinquent stake $D% >= $MAX_DELINQUENT_PCT% -- not now"
+if [ "$REBOOT" = 1 ]; then
+    [ -n "$SPARE" ] || bad "--reboot parks the keys on the spare, but no spare is recorded"
+    [ "$STAKED_AT" = "$SPARE_IP" ] || bad "--reboot: the staked identity must be on the recorded spare ($SPARE_IP), it is at '${STAKED_AT:-?}'"
+fi
+ARGS="$(on "$MAIN" "systemctl show $SVC -p ExecStart --value | sed -E 's/.*argv\[\]=([^;]*) ;.*/\1/' | cut -d' ' -f2-")"
+if [ -n "$BINARY" ]; then
+    [ -r "$BINARY" ] || die "no such file: $BINARY"
+    NAME="$(basename "$BINARY")"
+    say "upload $NAME ($(du -h "$BINARY" | cut -f1))"
+    scp "${HS_SSH_OPTS[@]}" -q "$BINARY" "$MAIN:$AGAVE_BIN/$NAME.upload" && on "$MAIN" "mv $AGAVE_BIN/$NAME.upload $AGAVE_BIN/$NAME && chmod 755 $AGAVE_BIN/$NAME"
+    [ "$(sha256sum "$BINARY" | cut -d' ' -f1)" = "$(on "$MAIN" "sha256sum $AGAVE_BIN/$NAME | cut -d' ' -f1")" ] || die "checksum mismatch after upload"
+    NEWVER="$(on "$MAIN" "$AGAVE_BIN/$NAME --version")"
+    # clap parses the whole command line before --version: unknown flags fail here, not at start.
+    # It does NOT check value ranges (e.g. 4.5 rejects --limit-blockstore-size < 100000000).
+    on "$MAIN" "$AGAVE_BIN/$NAME $ARGS --version >/dev/null" && ok "new binary accepts the unit's command line: $NEWVER" \
+        || bad "the new binary rejects the unit's command line"
+fi
+[ "$FAILURES" -eq 0 ] || die "$FAILURES pre-flight check(s) failed"
+CUR="$(on "$MAIN" "$AGAVE_BIN/agave-validator --version")"
+
+step "plan"
+log "  main $MAIN, running: $CUR"
+[ -n "$BINARY" ] && log "  install: $NEWVER  (current kept as agave-validator.prev-$STAMP)"
+[ "$REBOOT" = 1 ] && log "  keys: park on the spare's tmpfs, disable $SVC (no restart loop without keys)"
+log "  restart: drop-in --no-snapshot-fetch, agave-validator exit (waits for a snapshot)"
+[ "$APT" = 1 ] && log "  apt-get full-upgrade during the exit wait"
+[ "$REBOOT" = 1 ] && log "  reboot, restore + verify keys, shred the parked copy, start"
+log "  wait for the tip, remove the drop-in"
+confirm RESTART ""
+
+# ------------------------------------------------------------------ execute
+step "executing"
+if [ -n "$BINARY" ]; then
+    on "$MAIN" "set -e; B=$AGAVE_BIN; cp -p \$B/agave-validator \$B/agave-validator.prev-$STAMP
+        cp \$B/$NAME \$B/agave-validator.new
+        sudo -n setcap cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon=p \$B/agave-validator.new
+        mv \$B/agave-validator.new \$B/agave-validator"
+    say "installed: $(on "$MAIN" "$AGAVE_BIN/agave-validator --version")  (caps: $(on "$MAIN" "getcap $AGAVE_BIN/agave-validator | cut -d' ' -f2"))"
+fi
+
+# Drop-in: same ExecStart plus --no-snapshot-fetch, generated from the live unit.
+on "$MAIN" "set -e; U=\$(systemctl show $SVC -p FragmentPath --value)
+    awk 'BEGIN{print \"# hs restart $STAMP: boot from the local snapshot; removed once back at the tip\"; print \"[Service]\"; print \"ExecStart=\"}
+         /^ExecStart=/{f=1} f{ if (\$0 ~ /\\\\\$/) print; else {print \$0 \" \\\\\"; print \"  --no-snapshot-fetch\"; f=0} }' \"\$U\" > /tmp/hs-dropin.conf
+    grep -q -- '--no-snapshot-fetch' \"\$U\" && { echo 'unit already has --no-snapshot-fetch'; rm /tmp/hs-dropin.conf; exit 0; }
+    sudo -n install -d $DROPIN_DIR && sudo -n install -m644 /tmp/hs-dropin.conf $DROPIN && rm /tmp/hs-dropin.conf
+    sudo -n systemctl daemon-reload"
+on "$MAIN" "systemctl cat $SVC | grep -q -- '--no-snapshot-fetch'" || die "drop-in not active"
+say "drop-in active: --no-snapshot-fetch"
+
+if [ "$REBOOT" = 1 ]; then
+    "$HS_ROOT/libexec/hs-keys" park
+    on "$MAIN" "sudo -n install -d $(dirname "$RUNTIME_DROPIN") && printf '[Service]\nRestart=no\n' | sudo -n tee $RUNTIME_DROPIN >/dev/null \
+        && sudo -n systemctl daemon-reload && sudo -n systemctl disable $SVC 2>/dev/null"
+    say "keys parked, $SVC disabled with Restart=no for this boot"
+fi
+
+OLDPID="$(on "$MAIN" "systemctl show $SVC -p MainPID --value")"
+on "$MAIN" "rm -f ~/hs-exit.rc ~/hs-apt.rc; nohup setsid sh -c '$AGAVE_BIN/agave-validator -l \$(systemctl show $SVC -p ExecStart --value | grep -oE -- \"--ledger [^ ;]+\" | cut -d\" \" -f2) \
+    exit --min-idle-time 2 --max-delinquent-stake $MAX_DELINQUENT_PCT; echo \$? > ~/hs-exit.rc' > ~/hs-exit.log 2>&1 < /dev/null &"
+say "exit requested (pid $OLDPID); it waits for the next snapshot"
+if [ "$APT" = 1 ]; then
+    on "$MAIN" "nohup setsid sh -c 'sudo -n env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sh -c \"apt-get update -qq && nice -n 10 apt-get -y -o Dpkg::Options::=--force-confold full-upgrade\"; echo \$? > ~/hs-apt.rc' > ~/hs-apt.log 2>&1 < /dev/null &"
+    say "apt full-upgrade started (~/hs-apt.log on the main)"
+fi
+wait_rc() {   # wait_rc <file> <what> <timeout-min>
+    local n=0 rc
+    while :; do
+        rc="$(on "$MAIN" "cat ~/$1 2>/dev/null" || true)"; [ -n "$rc" ] && { echo "$rc"; return; }
+        n=$((n + 1)); [ $n -le $(( $3 * 3 )) ] || die "$2 not finished after $3 min"
+        [ $((n % 6)) = 0 ] && say "  waiting for $2: $(on "$MAIN" "tail -c 200 ~/hs-${1%.rc}.log | tr '\r' '\n' | grep -v '^$' | tail -1 | cut -c1-120" || true)" >&2
+        sleep 20
+    done
+}
+rc="$(wait_rc hs-exit.rc exit 90)"; [ "$rc" = 0 ] || die "agave-validator exit returned $rc (~/hs-exit.log)"
+say "validator exited"
+if [ "$APT" = 1 ]; then
+    rc="$(wait_rc hs-apt.rc apt 60)"; [ "$rc" = 0 ] || die "apt full-upgrade returned $rc (~/hs-apt.log) -- main is stopped, spare still votes"
+    say "apt done: $(on "$MAIN" "grep -cE '^(Setting up|Unpacking)' ~/hs-apt.log") package steps; reboot-required: $(on "$MAIN" 'test -f /var/run/reboot-required && echo yes || echo no')"
+fi
+
+if [ "$REBOOT" = 1 ]; then
+    on "$MAIN" "systemctl is-active -q $SVC" && die "$SVC is active again -- not rebooting"
+    KOLD="$(on "$MAIN" 'uname -r')"
+    say "rebooting the main (kernel $KOLD)"
+    on "$MAIN" "sudo -n systemctl reboot" || true
+    sleep 30
+    for _ in $(seq 1 60); do on "$MAIN" true 2>/dev/null && break; sleep 10; done
+    on "$MAIN" true || die "main not back after 10 min -- the spare keeps voting; check the console"
+    say "main is up: kernel $(on "$MAIN" 'uname -r'), cmdline: $(on "$MAIN" 'cat /proc/cmdline' | cut -c1-120)"
+    "$HS_ROOT/libexec/hs-keys" restore
+    "$HS_ROOT/libexec/hs-keys" shred
+    on "$MAIN" "sudo -n rm -f $RUNTIME_DROPIN; sudo -n systemctl daemon-reload; sudo -n systemctl enable $SVC 2>/dev/null; sudo -n systemctl start $SVC"
+    say "keys restored, $SVC enabled and started"
+else
+    for _ in $(seq 1 30); do
+        p="$(on "$MAIN" "systemctl show $SVC -p MainPID --value")"; [ "$p" != 0 ] && [ "$p" != "$OLDPID" ] && break; sleep 5
+    done
+    if [ "$p" = 0 ] || [ "$p" = "$OLDPID" ]; then
+        say "$SVC did not restart by itself (Restart= is not 'always'); starting it"
+        on "$MAIN" "sudo -n systemctl start $SVC"; sleep 5
+        p="$(on "$MAIN" "systemctl show $SVC -p MainPID --value")"; [ "$p" != 0 ] || die "$SVC failed to start"
+    fi
+    say "$SVC restarted (pid $p)"
+fi
+
+step "catching up"
+wait_caught_up "$MAIN" 10 3600
+on "$MAIN" "sudo -n rm -f $DROPIN; sudo -n rmdir $DROPIN_DIR 2>/dev/null; sudo -n systemctl daemon-reload"
+say "drop-in removed; main at the tip on $(on "$MAIN" "$AGAVE_BIN/agave-validator --version")"
+log "  next: hs swap to-main"

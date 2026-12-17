@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+#
+# hs swap -- move the staked identity between two hosts, with a full pre-flight,
+# a dry run and post-swap verification. Works for agave/Jito <-> agave/Jito
+# (TowerBFT or Alpenglow) and for Frankendancer (fdctl) on either side under TowerBFT.
+#
+#   hs swap to-spare [--check|--dry-run|--yes]     main  -> spare
+#   hs swap to-main  [--check|--dry-run|--yes]     spare -> main
+#   hs swap --from user@a --to user@b [...]        any pair
+#
+#   --check     pre-flight only        --dry-run   pre-flight + plan, change nothing
+#   --yes       do not ask for SWAP    (default: type SWAP to execute)
+#
+# The swap is these steps, in this order and nowhere else:
+#   prep:  target (agave) gets the staked key as an authorized voter -- harmless
+#          while it runs another identity: agave only votes when the vote
+#          account's node_pubkey equals its own identity
+#   1. demote the source to its unstaked identity (it stops voting)
+#   2. copy the consensus state to the target once it holds still, md5 on both ends
+#   3. promote the target so it refuses to vote without exactly that state
+# Consensus state: tower-1_9-<id>.bin under TowerBFT (promote --require-tower);
+# vote_history-<id>.bin under Alpenglow (agave requires it by default).
+#
+# The staked key is never copied as a file: whichever host has $STAKED_KEY streams
+# it over ssh into the other host's running agave (authorized-voter add and
+# set-identity read a keypair from stdin). It passes this control host only
+# inside the ssh pipe. A restart of either host comes back on its configured
+# unstaked identity -- never two voters.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+SOURCE=""; TARGET=""; DIR=""
+DRY_RUN=0; CHECK_ONLY=0; ASSUME_YES=0; KEY_STDIN=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        to-spare|to-main) DIR="$1"; shift ;;
+        --from)    SOURCE="${2:-}"; shift 2 ;;
+        --to)      TARGET="${2:-}"; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --check)   CHECK_ONLY=1; shift ;;
+        --yes|-y)  ASSUME_YES=1; shift ;;
+        --no-key-via-stdin) KEY_STDIN=0; shift ;;
+        -h|--help) usage ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+load_config
+: "${FD_BIN:=/home/ubuntu/firedancer/build/native/gcc/bin}"
+: "${FD_CONFIG:=/home/ubuntu/solana/config.toml}"
+: "${MAX_LAG_SLOTS:=150}" "${MAX_STATE_AGE_SEC:=120}" "${MIN_LEADER_GAP_SLOTS:=40}" "${MIN_DISK_FREE_PCT:=5}"
+AG_BIN="$AGAVE_BIN"; STAKED_PUBKEY_HINT="${STAKED_PUBKEY:-}"
+case "$DIR" in
+    to-spare) need MAIN; [ -n "$SPARE" ] || die "no spare recorded"; SOURCE="$MAIN"; TARGET="$SPARE" ;;
+    to-main)  need MAIN; [ -n "$SPARE" ] || die "no spare recorded"; SOURCE="$SPARE"; TARGET="$MAIN" ;;
+esac
+[ -n "$SOURCE" ] && [ -n "$TARGET" ] || die "give to-spare, to-main, or --from/--to"
+cluster() { solana_cli "$@"; }
+
+# Which client a host runs, from the unit that is actually active.
+detect() {
+    on "$1" "if systemctl is-active -q ${FD_SERVICE:-fire} 2>/dev/null; then echo fd;
+             elif systemctl is-active -q $VALIDATOR_SERVICE 2>/dev/null; then echo agave;
+             else echo none; fi"
+}
+
+# Per-client command builders, all run as the validator user.
+cli_of()     { [ "$1" = fd ] && echo "$FD_BIN/solana" || echo "$AG_BIN/solana"; }
+ledger_of()  {
+    if [ "$2" = fd ]; then
+        on "$1" "sudo sed -n '/^\[ledger\]/,/^\[/p' $FD_CONFIG | grep -oE '^ *path *= *\"[^\"]*\"' | head -1 | cut -d'\"' -f2"
+    else
+        on "$1" "systemctl show $VALIDATOR_SERVICE -p ExecStart --value | grep -oE -- '--ledger [^ ]+' | head -1 | cut -d' ' -f2"
+    fi
+}
+rpc_of() {
+    if [ "$2" = fd ]; then
+        local p; p=$(on "$1" "sudo sed -n '/^\[rpc\]/,/^\[/p' $FD_CONFIG | grep -oE '^ *port *= *[0-9]+' | grep -oE '[0-9]+$'" || true)
+        echo "http://127.0.0.1:${p:-8899}"
+    else
+        echo "http://127.0.0.1:8899"
+    fi
+}
+set_identity_cmd() {   # client ledger key require_state(0|1)
+    # Under Alpenglow agave requires the vote history by default; --require-tower
+    # would fail on a spare that never had a tower.
+    local rt=""
+    if [ "$1" = fd ]; then
+        [ "$4" = 1 ] && rt=" --require-tower"
+        echo "$FD_BIN/fdctl set-identity --config $FD_CONFIG $3$rt"
+    else
+        [ "$4" = 1 ] && [ "${STATE:-tower}" = tower ] && rt=" --require-tower"
+        echo "$AG_BIN/agave-validator -l $2 set-identity$rt $3"
+    fi
+}
+
+# ---------------------------------------------------------------- pre-flight
+
+log "${DIM}$(basename "$0")${RST}  source $SOURCE  ->  target $TARGET"
+[ "$DRY_RUN" = 1 ]    && log "${YEL}dry run: nothing will be changed${RST}"
+[ "$CHECK_ONLY" = 1 ] && log "${YEL}check only: pre-flight, no swap${RST}"
+
+step "reachability"
+for h in "$SOURCE" "$TARGET"; do
+    on "$h" true >/dev/null 2>&1 && ok "$h reachable (multiplexed connection open)" || bad "$h unreachable over ssh"
+done
+[ "$FAILURES" -eq 0 ] || die "cannot continue without both hosts"
+for h in "$SOURCE" "$TARGET"; do
+    for _ in 1 2 3; do on "$h" true >/dev/null 2>&1 || { bad "$h dropped a command -- connection unstable"; break; }; sleep 1; done
+done
+[ "$FAILURES" -eq 0 ] || die "ssh to the pair is not stable enough to swap"
+
+step "clients"
+SRC_CLIENT=$(detect "$SOURCE"); TGT_CLIENT=$(detect "$TARGET")
+[ "$SRC_CLIENT" != none ] && ok "source runs $SRC_CLIENT" || bad "source: neither ${FD_SERVICE:-fire} nor $VALIDATOR_SERVICE is active"
+[ "$TGT_CLIENT" != none ] && ok "target runs $TGT_CLIENT" || bad "target: neither ${FD_SERVICE:-fire} nor $VALIDATOR_SERVICE is active"
+[ "$FAILURES" -eq 0 ] || die "cannot identify the clients"
+SRC_LEDGER=$(ledger_of "$SOURCE" "$SRC_CLIENT"); SRC_LEDGER="${SRC_LEDGER:-/mnt/ledger}"
+TGT_LEDGER=$(ledger_of "$TARGET" "$TGT_CLIENT"); TGT_LEDGER="${TGT_LEDGER:-/mnt/ledger}"
+SRC_CLI=$(cli_of "$SRC_CLIENT"); TGT_CLI=$(cli_of "$TGT_CLIENT")
+ok "ledgers: source $SRC_LEDGER, target $TGT_LEDGER"
+
+step "identity and on-chain state"
+SRC_HAS_KEY="$(on "$SOURCE" "$SRC_CLI address -k $STAKED_KEY 2>/dev/null | tail -1" || true)"
+TGT_HAS_KEY="$(on "$TARGET" "$TGT_CLI address -k $STAKED_KEY 2>/dev/null | tail -1" || true)"
+if [ "$KEY_STDIN" = 1 ]; then
+    STAKED_PUBKEY="${SRC_HAS_KEY:-$TGT_HAS_KEY}"
+    [ -n "$STAKED_PUBKEY" ] || die "--key-via-stdin: neither host has $STAKED_KEY"
+    [ -z "$SRC_HAS_KEY" ] || [ -z "$TGT_HAS_KEY" ] || [ "$SRC_HAS_KEY" = "$TGT_HAS_KEY" ] \
+        || die "the two hosts hold DIFFERENT keys at $STAKED_KEY ($SRC_HAS_KEY vs $TGT_HAS_KEY)"
+else
+    STAKED_PUBKEY="$SRC_HAS_KEY"
+    [ -n "$STAKED_PUBKEY" ] || die "cannot read $STAKED_KEY on the source"
+fi
+key_local() { if [ "$1" = "$SOURCE" ]; then [ "$SRC_HAS_KEY" = "$STAKED_PUBKEY" ]; else [ "$TGT_HAS_KEY" = "$STAKED_PUBKEY" ]; fi; }
+key_peer()  { if [ "$1" = "$SOURCE" ]; then echo "$TARGET"; else echo "$SOURCE"; fi; }
+# Run a command that needs the staked key on host $1: with the local file ($2),
+# or with the key streamed from the other host into stdin ($3).
+run_with_key() {
+    if key_local "$1"; then on "$1" "$2"
+    else on "$(key_peer "$1")" "cat '$STAKED_KEY'" | on "$1" "$3"; fi
+}
+if [ "$KEY_STDIN" = 1 ]; then
+    for h in "$SOURCE" "$TARGET"; do
+        key_local "$h" && continue
+        c="$SRC_CLIENT"; [ "$h" = "$TARGET" ] && c="$TGT_CLIENT"
+        [ "$c" = agave ] && ok "$h has no key file: it gets the key from $(key_peer "$h") over ssh stdin when needed" \
+            || bad "$h runs $c without the key file -- only agave reads the key from stdin"
+    done
+fi
+if [ -z "$STAKED_PUBKEY_HINT" ]; then ok "staked identity: $STAKED_PUBKEY"
+elif [ "$STAKED_PUBKEY" = "$STAKED_PUBKEY_HINT" ]; then ok "staked identity: $STAKED_PUBKEY (matches STAKED_PUBKEY)"
+else bad "staked identity $STAKED_PUBKEY differs from STAKED_PUBKEY=$STAKED_PUBKEY_HINT"; fi
+SRC_UNSTAKED="$(on "$SOURCE" "$SRC_CLI address -k $UNSTAKED_KEY" 2>/dev/null | tail -1 || true)"
+[ -n "$SRC_UNSTAKED" ] && [ "$SRC_UNSTAKED" != "$STAKED_PUBKEY" ] \
+    && ok "source will demote to $SRC_UNSTAKED" || bad "source $UNSTAKED_KEY missing or equal to the staked key"
+
+GOSSIP="$(gossip_dump)"
+gossip_id() { gossip_id_at "$GOSSIP" "$1"; }
+gossip_ip() { gossip_ip_of "$GOSSIP" "$1"; }
+SRC_RUNNING="$(gossip_id "$(host_ip "$SOURCE")")"; TGT_RUNNING="$(gossip_id "$(host_ip "$TARGET")")"
+[ "$SRC_RUNNING" = "$STAKED_PUBKEY" ] && ok "source is running the staked identity (gossip)" \
+    || bad "source advertises '${SRC_RUNNING:-nothing}' in gossip, expected the staked identity -- wrong direction?"
+if [ "$TGT_RUNNING" = "$STAKED_PUBKEY" ]; then bad "target ALREADY advertises the staked identity -- both would vote"
+elif [ -z "$TGT_RUNNING" ]; then warn "target not visible in gossip yet"
+else ok "target advertises $TGT_RUNNING, no collision"; fi
+
+CHAIN="$(validator_line "$STAKED_PUBKEY")"
+if [ "$CHAIN" = MISSING ]; then bad "staked identity not in the cluster validator set"
+else
+    set -- $CHAIN; VOTE_PUBKEY="$5"
+    ok "on-chain: delinquent=$1 lastVote=$2 root=$3 stake=$(( $4 / 1000000000 )) SOL vote=$VOTE_PUBKEY"
+    [ "$1" = False ] || [ "$1" = false ] || bad "identity is already delinquent -- fix that first"
+fi
+
+step "target readiness ($TGT_CLIENT)"
+if key_local "$TARGET"; then
+    ok "staked key present in the target's ramdisk"
+    TGT_RAMFS="$(on "$TARGET" "stat -f -c %T $(dirname "$STAKED_KEY")" || true)"
+    [ "$TGT_RAMFS" = tmpfs ] && ok "target key dir is tmpfs" || bad "target key dir is '$TGT_RAMFS', not tmpfs"
+elif [ "$KEY_STDIN" != 1 ]; then
+    bad "target $STAKED_KEY is '${TGT_HAS_KEY:-missing}' -- run the keydrop first (or use --key-via-stdin)"
+fi
+if [ "$TGT_CLIENT" = agave ]; then
+    TGT_VOTE="$(on "$TARGET" "systemctl show $VALIDATOR_SERVICE -p ExecStart --value | grep -oE -- '--vote-account [^ ]+' | cut -d' ' -f2")"
+    [ "$TGT_VOTE" = "${VOTE_PUBKEY:-}" ] && ok "target --vote-account is $TGT_VOTE" \
+        || bad "target --vote-account '$TGT_VOTE' != on-chain vote account '${VOTE_PUBKEY:-?}'"
+fi
+TGT_RPC=$(rpc_of "$TARGET" "$TGT_CLIENT")
+LAG="$(on "$TARGET" "L=\$($TGT_CLI slot -u $TGT_RPC 2>/dev/null); C=\$($TGT_CLI slot -u m 2>/dev/null); [ \"\$L\" -eq \"\$L\" ] 2>/dev/null && [ \"\$C\" -eq \"\$C\" ] 2>/dev/null && echo \$((C-L)) || echo UNKNOWN" || echo UNKNOWN)"
+if [ "$LAG" = UNKNOWN ]; then bad "cannot determine replay lag on the target"
+elif [ "$LAG" -le "$MAX_LAG_SLOTS" ]; then ok "target replay lag: $LAG slots (limit $MAX_LAG_SLOTS)"
+else bad "target replay lag $LAG slots > $MAX_LAG_SLOTS -- let it catch up"; fi
+
+step "binaries"
+for spec in "source:$SOURCE:$SRC_CLIENT" "target:$TARGET:$TGT_CLIENT"; do
+    IFS=: read -r name h client <<<"$spec"
+    if [ "$client" = fd ]; then
+        v="$(on "$h" "$FD_BIN/fdctl version 2>&1 | head -1" || true)"
+        [ -n "$v" ] && ok "$name fdctl $v" || bad "$name: cannot run fdctl"
+    else
+        v="$(on "$h" "$AG_BIN/agave-validator --version 2>&1 | head -1" || true)"
+        # sudo: a process that gained file capabilities (XDP) is non-dumpable, so
+        # even its own user cannot follow /proc/PID/exe.
+        same="$(on "$h" "p=\$(systemctl show $VALIDATOR_SERVICE -p MainPID --value); [ \"\$(sudo -n stat -L -c %i /proc/\$p/exe 2>/dev/null)\" = \"\$(stat -c %i $AG_BIN/agave-validator)\" ] && echo yes || echo no" || echo no)"
+        [ -n "$v" ] && ok "$name $v" || bad "$name: cannot run agave-validator"
+        [ "$same" = yes ] || warn "$name: running process is not the on-disk agave-validator (replaced since start?) -- admin RPC still works"
+        on "$h" "test -S $([ "$name" = source ] && echo "$SRC_LEDGER" || echo "$TGT_LEDGER")/admin.rpc" \
+            && ok "$name admin.rpc socket present" || bad "$name admin.rpc socket missing"
+    fi
+done
+
+step "consensus state"
+age_of() { on "$1" "[ -f '$2' ] && echo \$(( \$(date +%s) - \$(stat -c %Y '$2') )) || echo MISSING" || echo MISSING; }
+VH_AGE="$(age_of "$SOURCE" "$SRC_LEDGER/vote_history-$STAKED_PUBKEY.bin")"
+if [ "$VH_AGE" != MISSING ] && [ "$VH_AGE" -le "$MAX_STATE_AGE_SEC" ]; then
+    STATE=vote_history; STATE_NAME="vote_history-$STAKED_PUBKEY.bin"; STATE_LABEL="vote history"
+    ok "Alpenglow: the source writes $STATE_NAME (the tower is not used)"
+    [ "$SRC_CLIENT" = agave ] && [ "$TGT_CLIENT" = agave ] || bad "Alpenglow swaps are only implemented agave <-> agave"
+else
+    STATE=tower; STATE_NAME="tower-1_9-$STAKED_PUBKEY.bin"; STATE_LABEL="tower"
+    ok "TowerBFT: copying $STATE_NAME"
+fi
+SRC_STATE="$SRC_LEDGER/$STATE_NAME"; TGT_STATE="$TGT_LEDGER/$STATE_NAME"
+STATE_AGE="$(age_of "$SOURCE" "$SRC_STATE")"
+if [ "$STATE_AGE" = MISSING ]; then bad "no $STATE_LABEL on the source at $SRC_STATE"
+elif [ "$STATE_AGE" -le "$MAX_STATE_AGE_SEC" ]; then ok "source $STATE_LABEL is ${STATE_AGE}s old"
+else bad "source $STATE_LABEL is ${STATE_AGE}s old (limit $MAX_STATE_AGE_SEC) -- is it voting?"; fi
+STALE="$(on "$TARGET" "[ -f '$TGT_STATE' ] && stat -c %Y '$TGT_STATE' || echo none" || echo none)"
+[ "$STALE" = none ] && ok "no stale $STATE_LABEL on the target" || warn "stale $STATE_LABEL on the target -- removed before the copy"
+on "$TARGET" "t=$TGT_LEDGER/.hotswap-write-test.\$\$; touch \$t && rm -f \$t" >/dev/null 2>&1 \
+    && ok "target $TGT_LEDGER writable" || bad "target cannot write to $TGT_LEDGER"
+
+step "leader schedule"
+NEXT_LEADER="$(next_leader_gap "$STAKED_PUBKEY")"
+if [ "$NEXT_LEADER" = UNKNOWN ]; then warn "could not read the leader schedule; the swap will not wait for a gap"
+else
+    set -- $NEXT_LEADER
+    [ "$1" -ge "$MIN_LEADER_GAP_SLOTS" ] && ok "next own leader slot in $1 slots (~$(( $1 * 22 / 100 ))s at ~220 ms/slot)" \
+        || warn "own leader slot in $1 slots -- the swap will wait for it to pass"
+fi
+
+step "disk"
+for spec in "source:$SOURCE:$SRC_LEDGER" "target:$TARGET:$TGT_LEDGER"; do
+    IFS=: read -r name h led <<<"$spec"
+    for mnt in / "$led"; do
+        used="$(on "$h" "df --output=pcent '$mnt' 2>/dev/null | tail -1 | tr -dc '0-9'" || echo 100)"
+        [ $((100 - used)) -ge "$MIN_DISK_FREE_PCT" ] && ok "$name $mnt: $((100 - used))% free" || bad "$name $mnt: only $((100 - used))% free"
+    done
+done
+
+step "pre-flight result"
+if [ "$FAILURES" -gt 0 ]; then log "  ${RED}$FAILURES check(s) failed -- not swapping${RST}"; exit 1; fi
+log "  ${GRN}all checks passed${RST}"
+[ "$CHECK_ONLY" = 1 ] && exit 0
+
+# --------------------------------------------------------------------- plan
+
+DEMOTE="$(set_identity_cmd "$SRC_CLIENT" "$SRC_LEDGER" "$UNSTAKED_KEY" 0)"
+PROMOTE="$(set_identity_cmd "$TGT_CLIENT" "$TGT_LEDGER" "$STAKED_KEY" 1)"
+PROMOTE_STDIN="$(set_identity_cmd "$TGT_CLIENT" "$TGT_LEDGER" "" 1)"
+ROLLBACK="$(set_identity_cmd "$SRC_CLIENT" "$SRC_LEDGER" "$STAKED_KEY" 1)"
+ROLLBACK_STDIN="$(set_identity_cmd "$SRC_CLIENT" "$SRC_LEDGER" "" 1)"
+PREP=""; PREP_STDIN=""
+if [ "$TGT_CLIENT" = agave ]; then
+    PREP="$AG_BIN/agave-validator -l $TGT_LEDGER authorized-voter add $STAKED_KEY"
+    PREP_STDIN="$AG_BIN/agave-validator -l $TGT_LEDGER authorized-voter add"
+fi
+# What a human runs to roll back, and what the plan shows for the target.
+if key_local "$SOURCE"; then RB_HOWTO="$SOURCE $ROLLBACK"
+else RB_HOWTO="ssh $TARGET cat $STAKED_KEY | ssh $SOURCE $ROLLBACK_STDIN"; fi
+if key_local "$TARGET"; then PREP_SHOW="$PREP"; PROMOTE_SHOW="$PROMOTE"
+else PREP_SHOW="${PREP_STDIN:+$PREP_STDIN   (key on stdin from $SOURCE)}"; PROMOTE_SHOW="$PROMOTE_STDIN   (key on stdin from $SOURCE)"; fi
+
+step "plan"
+cat <<PLAN
+  prep. target: ${PREP_SHOW:-(fdctl reads authorized_voter_paths from its config)}
+        target: rm -f $TGT_STATE
+        wait until the next own leader slot is >= $MIN_LEADER_GAP_SLOTS slots away
+  1.    source: $DEMOTE
+  2.    $STATE_LABEL: wait for it to settle, then $SOURCE:$SRC_STATE -> $TARGET:$TGT_STATE   (md5 both ends)
+  3.    target: $PROMOTE_SHOW
+
+  Rollback if 3 fails (the source still has its $STATE_LABEL):
+        $RB_HOWTO
+PLAN
+
+[ "$DRY_RUN" = 1 ] && { log "\n${YEL}dry run: stopping here${RST}"; exit 0; }
+confirm SWAP ""
+
+# ------------------------------------------------------------------ execute
+
+step "executing"
+if [ -n "$PREP" ]; then
+    out="$(run_with_key "$TARGET" "$PREP" "$PREP_STDIN" 2>&1)" || case "$out" in
+        *"already present"*) ;;
+        *) die "authorized-voter add failed on the target: $out -- nothing changed" ;;
+    esac
+    printf '  [%s] target: staked key is an authorized voter\n' "$(ts)"
+fi
+on "$TARGET" "rm -f '$TGT_STATE'"
+
+# Leader-slot gate: re-read right before demoting.
+for _ in $(seq 1 60); do
+    gap="$(next_leader_gap "$STAKED_PUBKEY")"
+    [ "$gap" -ge "$MIN_LEADER_GAP_SLOTS" ] && break
+    printf '  [%s] own leader slot in %s slots, waiting\n' "$(ts)" "$gap"; sleep 4
+done
+
+T0=$(date +%s.%N)
+printf '  [%s] 1. demoting the source\n' "$(ts)"
+on "$SOURCE" "$DEMOTE" >/dev/null || die "demote failed -- source unchanged, nothing to roll back"
+
+# agave writes the tower from the voting-service thread, after replay has
+# decided the vote: a vote decided just before the demote can rewrite the file
+# ~100 ms after set-identity returns (2026-10-19, md5 mismatch). Votor's vote
+# history is written every ~200 ms (max gap seen 364 ms). Copy only once the mtime
+# has held still for 0.8 s.
+printf '  [%s] 2. waiting for the source %s to settle\n' "$(ts)" "$STATE_LABEL"
+on "$SOURCE" "p=; for _ in \$(seq 1 13); do m=\$(stat -c %y '$SRC_STATE'); [ \"\$m\" = \"\$p\" ] && exit 0; p=\$m; sleep 0.8; done; exit 1" \
+    || die "source $STATE_LABEL still changing 10 s after the demote -- roll back: $RB_HOWTO"
+printf '  [%s]    copying the %s\n' "$(ts)" "$STATE_LABEL"
+on "$SOURCE" "cat '$SRC_STATE'" | on "$TARGET" "cat > '$TGT_STATE.tmp' && mv '$TGT_STATE.tmp' '$TGT_STATE'" \
+    || die "$STATE_LABEL copy failed -- roll back: $RB_HOWTO"
+SRC_MD5="$(on "$SOURCE" "md5sum '$SRC_STATE' | cut -d' ' -f1")"
+TGT_MD5="$(on "$TARGET" "md5sum '$TGT_STATE' | cut -d' ' -f1")"
+[ "$SRC_MD5" = "$TGT_MD5" ] || die "$STATE_LABEL md5 mismatch ($SRC_MD5 vs $TGT_MD5) -- roll back: $RB_HOWTO"
+printf '  [%s]    md5 %s on both ends\n' "$(ts)" "$SRC_MD5"
+
+printf '  [%s] 3. promoting the target\n' "$(ts)"
+run_with_key "$TARGET" "$PROMOTE" "$PROMOTE_STDIN" >/dev/null || die "promote failed -- roll back: $RB_HOWTO"
+T1=$(date +%s.%N)
+printf '  [%s] %sdone in %.2fs%s\n' "$(ts)" "$GRN" "$(awk -v a="$T0" -v b="$T1" 'BEGIN{print b-a}')" "$RST"
+
+# -------------------------------------------------------------- verification
+
+step "verifying the target is voting"
+LAST=0
+for i in 1 2 3; do
+    sleep 12
+    line="$(validator_line "$STAKED_PUBKEY")"; [ "$line" = MISSING ] && line="MISSING 0 0"
+    set -- $line
+    printf '  %s  delinquent=%s lastVote=%s root=%s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$3"
+    case "$1" in False|false) ;; *) bad "delinquent after the swap" ;; esac
+    [ "$i" -gt 1 ] && { [ "$2" -gt "$LAST" ] || bad "lastVote did not advance ($LAST -> $2)"; }
+    LAST="$2"
+done
+GOSSIP="$(gossip_dump)"
+NOW_IP="$(gossip_ip "$STAKED_PUBKEY")"
+[ "$NOW_IP" = "$(host_ip "$TARGET")" ] && ok "gossip: $STAKED_PUBKEY at $NOW_IP" || bad "gossip shows the staked identity at '${NOW_IP:-nowhere}'"
+
+if [ "$FAILURES" -gt 0 ]; then
+    log "\n  ${RED}swap completed but verification found problems${RST}"
+    log "  roll back with: $RB_HOWTO"
+    exit 1
+fi
+log "\n  ${GRN}swap complete and verified: $STAKED_PUBKEY is voting on $TARGET${RST}"
+log "  ${DIM}set-identity is live only: each host's configured identity is its unstaked"
+log "  key, so a restart of either one comes back unstaked -- never two voters.${RST}"
